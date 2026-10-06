@@ -6,6 +6,11 @@
 
 ### 新增
 
+- **告警/看板的反向核对**（`tests/test_ops_assets.py`）：原有核对是单向的（只验"引用的指标存在"），
+  结构上抓不到"暴露了却没人消费"。新增孤儿检查 + 一条豁免清单（每项须写明理由），
+  以及"时间戳类规则必须带 uptime 门槛"的不变式
+- **配置三处同步性的机器核对**（`tests/test_config_docs.py`）：`Settings` 的每个字段都必须在
+  `README.md` 配置表与 `.env.example` 里出现。此前只写在约定里、没有测试守着
 - **崩溃一致性基座**（`tests/reliability/`）：用真实子进程硬杀验证"进程被杀之后能否用同一
   `run_id` 接着跑完"。覆盖 10 个确定性崩溃点（9 个阶段边界 + 1 个批次边界）与 5 个随机时刻
   硬杀，断言收敛性（与一次跑完**逐字节相同**）、原子性、负向边界与"已完成的工作不被重做"。
@@ -69,6 +74,28 @@
   `mode=recorded_live_run` / `is_live=false` 标记，标记不符即拒绝加载；请求未命中抛
   `ReplayMissError` 并停在检查点（状态 `waiting_for_model`），可用同一 `run_id` 续跑
 - 新增 `DEMO_MODE` / `MODEL_RECORD_PATH` / `DEMO_REPLAY_PATH` 三项配置
+
+### 修复
+
+- **调度器静默死掉时没有任何告警会响**：`ari_worker_last_job_timestamp_seconds` 一直暴露在
+  `/metrics`，但告警与看板**都没引用**。而这条故障路径上现有规则全都不响——进程活着（`up=1`）、
+  `ari_worker_ready` 只在启动时置真、不会因调度器后来死掉而回落，`AriJobFailures` 也只统计
+  "跑过且失败"的任务。新增 `AriSchedulerSilent`（存活超 30 分钟却 30 分钟无任务跑完）。
+  **uptime 门槛不是装饰**：从未跑过任务时该指标初值为 0（`HealthState` 里 `_last_job_at or 0`），
+  `time() - 0` 是极大值，少了它刚启动的 worker 就会误报
+- **SLI #8 无法落地为告警**：`docs/slo.md` 把"最久等待 ≤ 10 分钟"列为 SLI #8 并注明数据来自
+  `/metrics`，但告警里只有按条数的 `AriQueueBacklog`。新增 `AriQueueStuck`
+  （`ari_queue_oldest_wait_seconds > 600`，阈值取自该文档）
+- **计划 Agent 广告了它不会接受的工具**：user prompt 里塞的是注册表的**全部** schema（5 个），
+  而 `_is_valid` 只认白名单里的 3 个，其中两个（`collect_reviews` / `send_report`）连 system prompt
+  都没提过。模型一旦选中其中之一，整份计划被静默回退成默认计划——这次规划调用的钱已经花了，
+  用户却只看到"退回了默认流程"。改为只广告白名单内的工具（`Planner.advertised_schemas`）
+- **web 健康端点失败一次就永不重试**：`_health_server_started` 曾在 `try` **之前**置位，于是
+  `WEB_HEALTH_PORT` 被占用或绑定失败一次之后，该进程内每一次重跑都在开头静默 `return`，
+  连那条 warning 都不再有——排查者只能看到最早的一条日志。改为**启动成功后才置位**
+- **README 配置表缺 `MODEL_PROVIDER`**：代码与 `.env.example` 里都有，配置表里始终没有，
+  而配置表是用户唯一的发现入口。补上并写明它的真实语义（**不切换实现**，只进模型配置指纹与
+  评测报告元数据）
 
 ### 修复
 
