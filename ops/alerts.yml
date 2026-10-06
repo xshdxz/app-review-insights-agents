@@ -64,8 +64,36 @@ groups:
         annotations:
           summary: "有运行在排队，却没有任何执行者在消费"
           description: "提交上去的运行会一直停在排队中。检查 worker 容器是否在跑、RUN_QUEUE_ENABLED 是否为 true。"
+
+      # SLI #8（docs/slo.md）：最久等待 ≤ 10 分钟。比积压条数更该被盯——3 条积压不用管，
+      # 1 条等了 40 分钟必须管：后者说明队列在动，但某一条卡住了。
+      - alert: AriQueueStuck
+        expr: ari_queue_oldest_wait_seconds > 600
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "队列里有运行已等待超过 10 分钟"
+          description: "队列不是没在动就是被一条卡住了。对照 ari_queue_depth（是否在下降）与 ari_queue_executor_seen（是否有人消费）。"
   - name: ari-jobs
     rules:
+      # 这一条补的是**完全看不见**的故障：调度器线程死了 / 所有 job 静默不再触发。
+      # 此时进程活着（up=1）、ready 仍是 1（它只在启动时置位、不会回落）、jobs_total
+      # 的失败计数也不增长——上面每条规则都不响，而 ari_worker_last_job_timestamp_seconds
+      # 是唯一能发现它的信号（这正是它此前被暴露却无人消费的后果）。
+      #
+      # **uptime 门槛不是装饰**：从未跑过任务的进程该指标初值为 0（HealthState 里
+      # `_last_job_at or 0`），`time() - 0` 是极大值，所以刚启动、还没走到第一个任务窗口的
+      # worker 会命中后半段条件。要求存活满 30 分钟，就把"刚起来还没到点"排除在外。
+      - alert: AriSchedulerSilent
+        expr: time() - ari_worker_last_job_timestamp_seconds > 1800 and ari_worker_uptime_seconds > 1800
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "worker 已存活超过 30 分钟，但 30 分钟内没有任何任务跑完"
+          description: "进程活着、ready 也是 1，因此这不是崩溃——是调度器线程没在推进（或 job 全部静默未触发）。查看启动日志里的调度失败 traceback，以及 /metrics 的 ari_worker_jobs_total 是否停止增长。"
+
       - alert: AriJobFailures
         expr: increase(ari_worker_jobs_total{result="failed"}[1h]) > 0
         for: 5m

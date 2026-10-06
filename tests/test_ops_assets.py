@@ -75,6 +75,75 @@ def test_every_alert_rule_is_actionable():
         assert annotations.get("description"), f"{rule['alert']} 缺少 description"
 
 
+def test_alert_timestamp_rules_require_an_uptime_guard():
+    """拿"距今多久"做判据的规则，必须同时要求进程已存活够久。
+
+    `ari_worker_last_job_timestamp_seconds` 在**从未跑过任务**时的初值是 0
+    （`HealthState` 里 `_last_job_at or 0`），于是 `time() - 0` 是极大值。少了 uptime
+    门槛，任何刚启动、还没走到第一个任务窗口的 worker 都会命中——一条一上线就响的
+    假告警，而这个文件开头正写着"宁可少报，不要报噪声"。
+    """
+    for rule in _alert_rules():
+        expr = rule["expr"]
+        if "ari_worker_last_job_timestamp_seconds" not in expr:
+            continue
+        assert "ari_worker_uptime_seconds" in expr, (
+            f"{rule['alert']} 用时间戳判『多久没跑任务』，却没有 ari_worker_uptime_seconds "
+            f"门槛：首次运行前该指标为 0，会立刻误报。expr={expr}"
+        )
+
+
+def test_metrics_we_emit_are_consumed_by_alerts_or_dashboard():
+    """反向核对：暴露出来的指标必须有人消费，否则记进这份清单说明为什么不用。
+
+    踩过的坑：`ari_worker_last_job_timestamp_seconds` 被 /metrics 暴露了很久，而告警与
+    看板**都没引用**——于是"调度器线程死了、所有 job 静默不再触发"这种故障下，进程活着、
+    ready 是 1、失败计数不增长，每条规则都不响，而唯一能发现它的信号没人看。
+    原有的核对是**单向**的（只验"引用的指标存在"），结构上抓不到这一类。
+    """
+    #: 有意不接告警/看板的指标，每个都要有一句理由。新增豁免必须同时写清原因。
+    #: （已被引用的指标不会落进差集，不必列在这里。）
+    intentionally_unconsumed = {
+        "ari_worker_up": "恒为 1 的占位 gauge；Prometheus 自带的 up{} 才是正确信号",
+        "ari_stage_duration_seconds_max": "只作为排查时的原始分布，未设定阈值",
+        "ari_stage_duration_seconds_count": "只作为排查时的样本量，未设定阈值",
+        "ari_model_latency_seconds_max": "只作为排查时的原始分布，未设定阈值",
+        "ari_model_latency_seconds_count": "只作为排查时的样本量，未设定阈值",
+    }
+
+    consumed: set[str] = set()
+    for rule in _alert_rules():
+        consumed |= referenced_metrics(rule["expr"])
+
+    dashboard = json.loads(
+        (OPS / "grafana" / "dashboards" / "ari-overview.json").read_text(encoding="utf-8")
+    )
+    for panel in dashboard["panels"]:
+        for target in panel["targets"]:
+            consumed |= referenced_metrics(target["expr"])
+
+    orphans = sorted(rendered_metric_names() - consumed - set(intentionally_unconsumed))
+    assert not orphans, (
+        f"这些指标被 /metrics 暴露却没有任何告警或看板消费：{orphans}。"
+        f"要么接上，要么加进 intentionally_unconsumed 并写明理由——"
+        f"没人看的指标等于没有指标。"
+    )
+
+
+def test_scheduler_silence_is_alerted_on():
+    """调度器静默必须**有规则看着**，而不是只暴露一个指标。
+
+    `ari_worker_ready` 只在启动时置真、不会因调度器后来死掉而回落；`AriJobFailures` 也只
+    统计"跑过且失败"的任务。所以"job 静默不再触发"这条路径上，availability 与 jobs 两组
+    规则全都不响——必须有一条按"最近一次任务时间"判的规则兜住。
+    """
+    alerts = {rule["alert"] for rule in _alert_rules()}
+    assert "AriSchedulerSilent" in alerts, (
+        "缺少 AriSchedulerSilent：调度器线程静默死掉时，"
+        "现有规则（up / ready / 失败计数）一条都不会响"
+    )
+
+
 def test_prometheus_scrapes_only_the_long_running_process():
     """抓取目标只能指向**常驻**进程，端口还要与服务实际监听的端口一致。
 
