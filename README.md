@@ -254,6 +254,7 @@ Agent 层**包裹在确定性核心之外**：
 | `DEEPSEEK_API_KEY` | *(空)* | DeepSeek API 密钥。绝不提交真实密钥；`.env` 已被 git 忽略。 |
 | `MODEL_API_KEY` | *(空)* | 可切换的模型密钥（留空回退 `DEEPSEEK_API_KEY`）。 |
 | `MODEL_ENABLED` | `true` | 设为 `false` 视为没有可用模型：`auto` 档走演示回放，`live` 档装配失败。 |
+| `MODEL_PROVIDER` | `deepseek` | 供应商标识。**不切换实现**——客户端一律按 `MODEL_BASE_URL` 建 OpenAI 兼容调用；它只进模型配置指纹（改它会作废界面上的连通性校验缓存，下次交互重新探测）与评测报告元数据。 |
 | `MODEL_NAME` / `MODEL_BASE_URL` | `deepseek-chat` / `https://api.deepseek.com` | OpenAI 兼容端点。 |
 | `MODEL_TIMEOUT_SECONDS` / `MODEL_MAX_RETRIES` / `MODEL_MAX_TOKENS` | `60` / `2` / `8192` | 模型调用行为。 |
 | `MODEL_BUDGET_USD_PER_RUN` / `MODEL_BUDGET_USD_PER_DAY` | `0` / `0` | 费用预算（美元，0 = 不限制）。超限时流水线停在检查点，调高后可用同一 `run_id` 续跑。 |

@@ -7,7 +7,8 @@ from app_review_insights.agent.schemas import AgentPlan, ToolCall
 from app_review_insights.agent.tools import ToolRegistry
 
 _DEFAULT_TOOL = "run_analysis"
-# 与 PLANNER_SYSTEM_PROMPT 允许的工具集合保持一致；send_report 由调度/审批流程触发，不得入计划
+# Planner 能排进计划的工具集合。**必须与 PLANNER_SYSTEM_PROMPT 里提到的一致**：
+# 广告给模型的工具集大于这里，模型就会选到注定被拒的工具，白花一次规划调用。
 _PLANNER_ALLOWED_TOOLS = frozenset({"run_analysis", "query_corpus", "get_latest_report"})
 
 
@@ -34,13 +35,26 @@ class Planner:
         self.provider = provider
         self.registry = registry
 
+    def advertised_schemas(self) -> dict:
+        """只广告**会被 `_is_valid` 接受**的工具。
+
+        注册表里还有 collect_reviews / send_report（由调度与页面直接调用，模型不得排进计划）。
+        把它们的 schema 也塞进 prompt，等于给模型递上一个选了就会被整份驳回的选项：
+        计划被静默回退成默认计划，而这次规划调用的钱已经花掉了。
+        """
+        return {
+            name: schema
+            for name, schema in self.registry.schemas().items()
+            if name in _PLANNER_ALLOWED_TOOLS
+        }
+
     def plan(self, goal: str, app_url: str, review_limit: int = 200) -> AgentPlan:
         if self.provider is None:
             return default_plan(app_url, goal, review_limit)
         try:
             plan = self.provider.generate(
                 PLANNER_SYSTEM_PROMPT,
-                render_planner_user_prompt(goal, app_url, self.registry.schemas()),
+                render_planner_user_prompt(goal, app_url, self.advertised_schemas()),
                 AgentPlan,
             )
         except Exception:  # noqa: BLE001 - 规划失败一律回退默认计划（离线演示永不失效）

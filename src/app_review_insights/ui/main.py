@@ -172,11 +172,13 @@ def _ensure_health_server(settings: Settings, repository: RunRepository) -> None
     worker 读的是同一份数据，不抓 web 也不丢信息（见 D-14）。
     留着它是为了在页面对着的时候排查 web 进程自身。
     绑定失败只留痕：观测能力不能反过来拦住应用启动。
+
+    **标志位只在启动成功后才置真**：端口被占用是暂时的（占用者可能退出），一次失败就被
+    永久钉死会让该进程内所有后续重跑静默 return——连那条 warning 都不再有痕迹。
     """
     global _health_server_started
     if _health_server_started:
         return
-    _health_server_started = True
     state = HealthState(
         duration_stats=lambda: {
             "stage": repository.stage_timing_summary(),
@@ -189,6 +191,8 @@ def _ensure_health_server(settings: Settings, repository: RunRepository) -> None
         start_health_server(state, host=settings.web_health_host, port=settings.web_health_port)
     except Exception:
         logging.getLogger("ari-web").warning("web 健康端点启动失败（不影响应用）", exc_info=True)
+        return
+    _health_server_started = True
 
 
 #: 追踪同样只装配一次。
