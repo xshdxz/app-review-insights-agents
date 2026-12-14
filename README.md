@@ -30,8 +30,8 @@
 | **进程被硬杀之后能接着跑完** | 真子进程硬杀 × 15 个场景 + 随机时刻，断言结果与「一次跑完」**逐字节相同**；22 项全部走回放 ⇒ 零模型成本（`tests/reliability/`） |
 | **运行不依赖浏览器标签页** | 提交即入队，worker 认领执行；关掉页面照跑完（`EXECUTION_MODE=queued` + `RUN_QUEUE_ENABLED`），队列没人消费时界面**如实报警**而不是让人干等 |
 | **有对外契约** | HTTP 接口 9 个端点 + OpenAPI（`/docs`）；写端点需令牌、积压超限 429、取消是协作式的（响应里写明在阶段边界生效） |
-| **能出事，也能查** | `/metrics` 暴露阶段与模型耗时 P50/P95、队列深度与最久等待；每条 SLI 都写明怎么算；Runbook 11 个场景；备份恢复**真演练过** —— 见 [看板截图](docs/images/06-grafana-overview.png) |
-| **质量基线** | 695 项测试 / 覆盖率 92% / ruff 双绿 / CI 六个 job（Linux 3.11–3.13，含独立契约 job） |
+| **能出事，也能查** | `/metrics` 暴露阶段与模型耗时 P50/P95、队列深度与最久等待；9 条 SLI 写明计算口径；Runbook 12 个场景（含备份恢复演练） —— 见 [看板截图](docs/images/06-grafana-overview.png) |
+| **质量基线** | 753 项主套件通过（1 项可选 extra 跳过，另有 22 项可靠性用例全绿）/ 覆盖率 91.8%（API 94.0%）/ ruff 双绿 / CI 六个 job（Linux 3.11–3.13，含独立契约 job） |
 
 ---
 
@@ -113,7 +113,7 @@ F-001 免费内容大幅减少，付费墙限制基本功能   ← 15 条支持�
 - **检索质量有可回归的评测**（`docs/retrieval-eval.md`）：21 条查询（中 9 / 英 12）、答案锚定既有黄金集；纯 FTS 基线 recall@3 = 0.595。
   **首跑就撞出并修掉一个中文检索缺陷**——没有空白或标点的中文长问句会被当成一条必须逐字出现的短语，换个说法就一条都命不中（D-17）；
   修复后中文 recall@3 从 0.167 到 0.722，英文无回归。同一把尺子还把**查询改写的负收益**先证明、后关掉（D-18）。
-  **向量/混合那一路本机没有 provider，标注为未测**，不假装比过。
+  0.6/0.4 权重调优与 API 向量端仍未测，不假装比过。
 - **跨 App 对比**：单 App 深聊 / 多 App 横向对比
 
 ### 语料库管理
@@ -152,9 +152,9 @@ F-001 免费内容大幅减少，付费墙限制基本功能   ← 15 条支持�
 
 - **耗时可见**：`/metrics` 暴露各阶段与模型调用的 P50/P95（以秒为基本单位，`ari_stage_duration_seconds` / `ari_model_latency_seconds`）。耗时取自共享 SQLite，因此**web 进程里跑出来的流水线耗时，在 worker 的端点上同样看得到**——这也是为什么抓取目标只指向常驻的 worker：Streamlit 的脚本按会话执行，空闲时它连端点都不存在（D-14）。
 - **面板阈值与告警同源**：条形图变黄/红的那一刻，就是 `ops/alerts.yml` 要响的那一刻（阶段 30s/120s、模型 15s/60s）。
-- **告警即代码**：四条规则（进程存活 / 未就绪 / 阶段慢 / 模型慢 / 任务失败），引用的每个指标都由测试拿**真实渲染结果**逐条核对——引用不存在的指标等于一条永不触发的假告警，刻意**不留豁免名单**。
-- **出事了照着做**：`docs/slo.md`（6 条 SLI，每条写明用哪句 PromQL / SQL 算）+ `docs/runbook.md`（10 个场景：症状 → 先看什么 → 处置 → 怎么确认好了）。
-- **恢复能力是演练过的**：`scripts/backup_restore_drill.py` 用 SQLite 在线备份 API 备份、**从备份**恢复后逐表核对行数与内容摘要，真实记录见 `docs/backup-drill.md`。
+- **告警即代码**：9 条告警规则（进程存活 / 未就绪 / 阶段慢 / 模型慢 / 队列积压 / 执行者缺失 / 最久等待 / 调度静默 / 任务失败），引用的每个指标都由测试拿**真实渲染结果**逐条核对——引用不存在的指标等于一条永不触发的假告警，刻意**不留豁免名单**。
+- **出事了照着做**：`docs/slo.md`（9 条 SLI，每条写明用哪句 PromQL / SQL 算）+ `docs/runbook.md`（12 个场景：症状 → 先看什么 → 处置 → 怎么确认好了，含第 12 节备份与恢复演练）。
+- **恢复能力是演练过的**：`scripts/backup_restore_drill.py` 用 SQLite 在线备份 API 备份、**从备份**恢复后逐表核对行数与内容摘要，流程与记录见 `docs/runbook.md` 第 12 节。
 
 ### 作为服务运行（HTTP 接口）
 
@@ -240,9 +240,6 @@ Agent 层**包裹在确定性核心之外**：
 .\.venv\Scripts\python scripts/run_agent.py `
   --app-url "https://apps.apple.com/us/app/workout-for-women-home-gym/id839285684" `
   --goal "重点分析订阅转化" --out output/agent-run.json
-
-# 离线冒烟验证（不需要 API Key）
-.\.venv\Scripts\python scripts/manual_agent_test.py
 ```
 
 ---
@@ -296,8 +293,8 @@ Agent 层**包裹在确定性核心之外**：
 ## 测试与评测
 
 ```powershell
-# 全量测试（当前 695 项，覆盖率 92%）
-# 620 是本次实际执行的用例数；另有 22 项标了 reliability 的用例默认不跑（-m reliability）。
+# 全量测试（默认套件 753 passed, 1 skipped，覆盖率 91.8%；API 专项 18 passed，覆盖率 94.0%）
+# 另有 22 项标了 reliability 的用例默认不跑（-m reliability），总计 775 项实测通过。
 # 数字一律取 pytest 的输出，不要用 grep `def test_` 去数：parametrize 会展开成多例，
 # 嵌套在测试内部的局部辅助函数又会被 grep 误计入。
 .\.venv\Scripts\python -m pytest
@@ -335,40 +332,26 @@ CI 在 push / PR 时跑 ruff 与 pytest（Python 3.11 / 3.12 / 3.13）；实时�
 
 ## 项目结构
 
-```
+```text
+app.py                         # Streamlit 应用入口
+pages/                         # 多页应用（问答 / 监控 / 评测 / 语料库）
 src/app_review_insights/
-├── agent/          # Planner/Reviewer/Orchestrator/Tools/HumanInLoop
-├── collectors/     # AppStore/GooglePlay/Social(Reddit/X) + 瞬时故障重试
-├── llm/            # DeepSeek Provider + Prompt + Schema + 用量与预算计量
-├── monitor/        # Scheduler/Webhook/Report/Worker + 健康探针与告警
-├── pipeline/       # 核心流水线：orchestrator/analyze/validate/planning/traceability
-├── rag/            # embeddings/indexer/retrieval/answer/rewriter/schemas
-├── storage/        # RunRepository(检查点) + AgentRepository(FTS5语料库) + 迁移
-├── ui/             # Streamlit 主页面 + 组件
-├── config.py       # Settings 配置
-├── factory.py      # 依赖装配（单一装配点）
-├── models.py       # 领域模型
-├── logging_setup.py# 结构化日志（JSON Lines + run_id 关联）
-├── maintenance.py  # 数据保留清理与 VACUUM
-└── errors.py       # 异常类
-
-pages/
-├── 1_产品情报问答.py   # RAG 问答页
-├── 2_监控任务.py       # 监控任务管理 + 手动运行 + 实时推理展示
-├── 3_评测中心.py       # 评测结果可视化
-└── 4_语料库管理.py     # 语料搜索/删除/统计图表
-
-scripts/
-├── run_agent.py        # Agent CLI
-├── run_eval.py         # Prompt 评测 + 数据集完整性校验
-├── run_real_validation.py  # 端到端验证
-├── manual_agent_test.py    # 离线冒烟测试
-├── record_demo.py          # 录制一次真实运行，供演示模式回放
-├── setup.ps1           # 一键本机安装
-└── deploy.ps1          # 一键 Docker 部署
-
-evals/
-└── gold-reviews.json   # 标注评测数据集（30 个案例 / 120 条评论）
+├── agent/                     # Planner / Reviewer / Orchestrator / Tools / 人工审批
+├── api/                       # FastAPI HTTP 契约层（可选 [api] extra）
+├── collectors/                # App Store / Google Play / Social 采集与重试
+├── llm/                       # DeepSeek Provider / Prompt / Schema / 用量 / 缓存 / 录制
+├── monitor/                   # 定时调度 / Webhook / 队列执行 / Worker / 健康探针
+├── pipeline/                  # 核心确定性流水线：orchestrator/analyze/validate/planning/traceability
+├── rag/                       # 混合检索（FTS5 + 向量）/ 改写 / 问答与引用校验
+├── storage/                   # RunRepository / AgentRepository / WAL 连接 / 迁移 / 租约 / 演示档案
+├── ui/                        # Streamlit 主工作台渲染与交互状态
+├── config.py / factory.py     # Settings 配置与单一依赖装配点
+└── models.py / errors.py / export.py / input_parsing.py / cleaning.py / batching.py / logging_setup.py / maintenance.py / tracing.py
+scripts/                       # CLI、Prompt/检索评测、演示录制、备份恢复演练、安装/部署脚本
+evals/                         # 黄金评测集（30 例）与检索查询集（21 条）+ 历史归档
+ops/                           # Prometheus 抓取配置、9 条告警规则与 Grafana 看板
+docs/                          # 9 篇核心说明文档与核心截图（索引见 docs/README.md）
+tests/                         # 单元测试 + API 契约测试 + 子进程崩溃一致性矩阵
 ```
 
 ---
@@ -386,12 +369,12 @@ evals/
 
 ## 文档
 
-**完整文档导航见 [`docs/README.md`](docs/README.md)**（按「想跑起来 / 质量与评测 / 运维与可靠性 / 过程档案」分组）。最常被翻的几篇：
+**完整文档导航见 [`docs/README.md`](docs/README.md)**（按「想跑起来 / 质量与评测 / 运维与可靠性」分组，共 9 篇核心文档）。最常被翻的几篇：
 
-- `docs/architecture.md` — 流水线阶段、模块职责、状态机、数据流
-- `docs/defect-list.md` — 19 条缺陷记录（根因、证据、修法）
-- `docs/retrieval-eval.md` — 检索质量评测：查询集、指标口径、修复前后对照
-- `docs/runbook.md` — 11 个故障场景的处置手册
+- `docs/architecture.md` — 流水线阶段、模块职责、状态机、数据流与 Agent 降级矩阵
+- `docs/defect-list.md` — 20 条缺陷记录（根因、证据、修法）
+- `docs/retrieval-eval.md` — 检索质量评测：查询集、指标口径、修复对照与混合检索实测
+- `docs/runbook.md` — 12 个故障场景的处置手册（含第 12 节备份与恢复演练）
 - `docs/slo.md` — 9 条 SLI 的算法与 SLO 目标
 
 ---

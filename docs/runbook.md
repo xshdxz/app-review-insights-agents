@@ -1,7 +1,6 @@
 # Runbook：出问题照着做
 
-> 每一条都是"**症状 → 先看什么 → 处置 → 怎么确认好了**"。写法上刻意对齐本项目真实踩过的坑
-> （见 `docs/defect-list.md` 与 `AGENTS.md`），不是通用模板。
+> 每一条都是"**症状 → 先看什么 → 处置 → 怎么确认好了**"。写法上刻意对齐本项目真实踩过的坑（见 `docs/defect-list.md`）。
 
 ## 0. 通用开局
 
@@ -93,7 +92,7 @@ docker compose logs --tail 50 web       # 应用日志（LOG_FORMAT=json 时是 
 **先看什么**：`data/` 下的几个 SQLite。
 
 ```powershell
-..venvScriptspython -m app_review_insights.maintenance   # 清理终态运行 + 过期缓存 + VACUUM
+.\.venv\Scripts\python -m app_review_insights.maintenance   # 清理终态运行 + 过期缓存 + VACUUM
 ```
 
 | 表 | 保留策略 |
@@ -145,7 +144,7 @@ worker 默认每天自动跑一次（`MAINTENANCE_ENABLED=true`）。
 
 ```powershell
 # 与 CI 完全一致的调用方式（裸 pytest 不会把 CWD 放进 sys.path）
-..venvScriptspytest
+.\.venv\Scripts\pytest
 ```
 
 ---
@@ -170,4 +169,37 @@ curl http://127.0.0.1:8000/v1/queue   # 或直接看 /metrics 里的 ari_queue_*
 
 > 队列模式下的「继续」＝重新入队（`requeue`）：清租约 + 清取消请求后才可能被认领。
 > 若仍被活执行者持有，接口会如实报冲突，不会假装成功。
+
+---
+
+## 12. 备份与恢复演练
+
+SQLite 在 WAL 模式下由 `name.sqlite3` / `-wal` / `-shm` 三个文件共同描述状态，直接复制文件可能拿到不一致快照。本项目通过 SQLite 在线备份 API（`Connection.backup`）做一致快照备份，**从备份**恢复到隔离目录后再逐表核对行数、前 500 行内容摘要及 `PRAGMA integrity_check`（含 `AgentRepository` 的 `WITHOUT ROWID` FTS5 影子表与恢复后全文检索验证）。
+
+```powershell
+# 一键演练 configured databases（runs.sqlite3 / agent.sqlite3 / llm-cache.sqlite3）
+.\.venv\Scripts\python scripts/backup_restore_drill.py
+```
+
+校验逻辑由 `tests/test_backup_drill.py` 守护（覆盖少行、改内容、缺表、FTS5 检索及残留 WAL 清理）。
+
+**人工故障恢复流程：**
+
+```powershell
+# 1) 停掉写入方（web / api / worker），避免恢复期间发生并发写入
+docker compose stop web api worker
+
+# 2) 保留坏现场以便事后排查
+Copy-Item data/runs/runs.sqlite3 data/runs/runs.sqlite3.broken
+
+# 3) 用已验过的备份文件替换，并清掉旧库的 -wal / -shm
+Copy-Item output/backup-drill/backup/runs.sqlite3 data/runs/runs.sqlite3
+Remove-Item data/runs/runs.sqlite3-wal, data/runs/runs.sqlite3-shm -ErrorAction SilentlyContinue
+
+# 4) 校验并恢复服务
+.\.venv\Scripts\python scripts/backup_restore_drill.py
+docker compose start web api worker
+```
+
+**已知边界**：演练需手动或外挂 cron 定期触发并做异地副本；`output/` 与 `data/` 在同一磁盘上，不能替代跨机备份。
 

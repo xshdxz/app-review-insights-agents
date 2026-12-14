@@ -136,7 +136,7 @@ FTS 分为 0、靠向量分竞争；融合权重与截断逻辑不变。两项�
 `EMBEDDING_LOCAL_MODEL_PATH=BAAI/bge-small-zh-v1.5` 设进环境后，同一条命令就会多出一个 `hybrid` 配置：
 
 ```powershell
-.\\.venv\\Scripts\\python scripts/run_retrieval_eval.py --hybrid --output output\\retrieval-hybrid.json
+.\.venv\Scripts\python scripts/run_retrieval_eval.py --hybrid --output output\retrieval-hybrid.json
 ```
 
 | 指标 | 纯 FTS（基线） | 混合（两路召回 + bge-small-zh） | 差值 |
@@ -172,9 +172,7 @@ FTS 分为 0、靠向量分竞争；融合权重与截断逻辑不变。两项�
 
 ## 没测的部分（如实列出，不假装）
 
-- **向量 / 混合检索的质量**：本机没有 embedding provider（DeepSeek 不提供 `/embeddings`；没有本地向量运行时；HF 缓存里只有 reranker）。
-  接线已经做完并测过（`--hybrid` + 两路召回，见上一节），但**没有数字**。
-  这也意味着 0.6/0.4 的融合权重至今没被验证过——它是**未测**，不是「已经比过所以没问题」。
+- **向量融合权重与 API 向量端**：混合检索已使用本地模型 `BAAI/bge-small-zh-v1.5`（512 维）在 21 条查询上跑完一轮实测（recall@5 0.595 → 0.714，见上一节）；但 `0.6 / 0.4` 融合权重尚未调优，OpenAI 兼容 `/embeddings` API 端点也未做离线以外的实测。
 - **跨语言检索**（中文提问、英文语料）：词面检索天然做不到，那正是向量那一路的职责；本评测用 language 分组把差距显式暴露出来，
   而不是把中英混在一起做一个平均数把它盖住。
 - **多 App 合并语义**（`search_many` 的每个 App 取 top）：需要多 App 语料才谈得上，本次语料只有一个 App，属范围之外。
