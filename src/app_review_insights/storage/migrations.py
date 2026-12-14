@@ -146,17 +146,50 @@ LATEST_RUNS_VERSION = RUNS_MIGRATIONS[-1][0]
 LATEST_AGENT_VERSION = AGENT_MIGRATIONS[-1][0]
 
 
-def apply_migrations(connection: sqlite3.Connection, migrations: list[Migration]) -> int:
-    """执行所有高于当前 `user_version` 的迁移步骤，返回最终版本。
+def _split_statements(script: str) -> list[str]:
+    statements: list[str] = []
+    buffer = ""
+    for part in script.split(";"):
+        buffer = f"{buffer};{part}" if buffer else part
+        if sqlite3.complete_statement(buffer + ";"):
+            stmt = buffer.strip()
+            body = "\n".join(
+                line for line in stmt.splitlines() if not line.lstrip().startswith("--")
+            ).strip()
+            if body:
+                statements.append(stmt)
+            buffer = ""
+    if buffer.strip():
+        statements.append(buffer.strip())
+    return statements
 
-    已执行过的步骤会被跳过——这正是「改表结构不生效」问题的解药。
+
+def apply_migrations(connection: sqlite3.Connection, migrations: list[Migration]) -> int:
+    """在写锁事务内执行所有高于当前 `user_version` 的迁移步骤，返回最终版本。
+
+    使用 `BEGIN IMMEDIATE` 避免多进程同时启动时的 DDL 竞态；不在事务中调用
+    `executescript`（它会隐式提交），确保单个迁移步骤的 DDL 与版本号更新同进退。
     """
-    current = int(connection.execute("PRAGMA user_version").fetchone()[0])
-    for version, script in migrations:
-        if version <= current:
-            continue
-        connection.executescript(script)
-        # PRAGMA 不支持参数绑定；version 来自代码内常量，不是外部输入
-        connection.execute("PRAGMA user_version = " + str(int(version)))
-        current = version
+    if not migrations:
+        return int(connection.execute("PRAGMA user_version").fetchone()[0])
+
+    started_tx = not connection.in_transaction
+    if started_tx:
+        connection.execute("BEGIN IMMEDIATE")
+    try:
+        current = int(connection.execute("PRAGMA user_version").fetchone()[0])
+        for version, script in migrations:
+            if version <= current:
+                continue
+            for statement in _split_statements(script):
+                connection.execute(statement)
+            # PRAGMA 不支持参数绑定；version 来自代码内常量，不是外部输入
+            connection.execute("PRAGMA user_version = " + str(int(version)))
+            current = version
+    except BaseException:
+        if started_tx:
+            connection.rollback()
+        raise
+    if started_tx:
+        connection.commit()
     return current

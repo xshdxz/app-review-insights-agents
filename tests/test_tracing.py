@@ -193,3 +193,35 @@ def test_real_otel_spans_are_actually_nested(tmp_path, monkeypatch):
         if span.parent is None or span.parent.span_id != run_span_id
     ]
     assert not orphans, f"这些阶段 span 没有挂在 run span 下面：{orphans}"
+
+
+def test_span_propagates_caller_exception_and_ends_span(monkeypatch):
+    """span 内部业务异常必须原样透传，不能被吞成 RuntimeError。"""
+    tracer = _FakeTracer()
+    monkeypatch.setattr(tracing, "_tracer", tracer)
+
+    with pytest.raises(ValueError, match="业务异常"):
+        with tracing.span("analysis.run"):
+            raise ValueError("业务异常")
+
+    assert len(tracer.spans) == 1
+    assert tracer.spans[0].ended is True
+
+
+def test_orchestrator_cancellation_works_with_active_tracer(tmp_path, monkeypatch):
+    tracer = _FakeTracer()
+    monkeypatch.setattr(tracing, "_tracer", tracer)
+
+    repository = RunRepository(tmp_path / "runs.sqlite3")
+    orchestrator = AnalysisOrchestrator(
+        PipelineServices(repository=repository, batch_analyzer=None)
+    )
+    queued = orchestrator.enqueue(
+        AnalysisRequest(source_type=SourceType.JSON, analysis_goal="分析订阅转化"),
+        imported_reviews=[_review()],
+    )
+    orchestrator.cancel(queued.run_id)
+    run = orchestrator.execute(queued.run_id)
+
+    assert run.status is RunStatus.CANCELLED
+    assert all(span.ended for span in tracer.spans)

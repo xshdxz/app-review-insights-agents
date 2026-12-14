@@ -1,4 +1,4 @@
-# Docker 一键部署：构建并启动 web + worker
+﻿# Docker 一键部署：构建并启动 web + worker
 $ErrorActionPreference = "Stop"
 Set-Location (Split-Path $PSScriptRoot -Parent)
 
@@ -7,7 +7,9 @@ if (-not (Test-Path ".env")) {
 }
 
 docker compose build
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 docker compose up -d
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Start-Sleep -Seconds 5
 docker compose ps
 Write-Host "Web: http://localhost:8501"

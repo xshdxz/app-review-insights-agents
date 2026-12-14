@@ -5,6 +5,7 @@ web 进程默认不启动（SCHEDULER_ENABLED=false）；worker 进程启动。
 
 from __future__ import annotations
 
+import inspect
 import logging
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -12,17 +13,20 @@ from typing import Any
 
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
+from apscheduler.triggers.interval import IntervalTrigger
 
+from app_review_insights.errors import sanitize_error
 from app_review_insights.storage.agent_repository import AgentRepository
 
 logger = logging.getLogger("agent-scheduler")
+_REFRESH_JOB_ID = "_ari_refresh_jobs"
 
 
 class MonitorScheduler:
     def __init__(
         self,
         agent_repository: AgentRepository,
-        run_job_fn: Callable[[str], Any],
+        run_job_fn: Callable[..., Any],
         timezone: str = "UTC",
         on_job_result: Callable[[Any, Any, str | None], None] | None = None,
     ):
@@ -34,13 +38,21 @@ class MonitorScheduler:
 
     def start(self) -> None:
         self.refresh()
+        self._scheduler.add_job(
+            self.refresh,
+            trigger=IntervalTrigger(seconds=60),
+            id=_REFRESH_JOB_ID,
+            replace_existing=True,
+            max_instances=1,
+        )
         if not self._scheduler.running:
             self._scheduler.start()
 
     def refresh(self) -> None:
-        """按当前任务表重建全部定时任务（CRUD 后调用）。"""
+        """按当前任务表重建全部定时任务（保留内部周期刷新任务）。"""
         for job in self._scheduler.get_jobs():
-            job.remove()
+            if job.id != _REFRESH_JOB_ID:
+                job.remove()
         for job in self.agent_repository.list_jobs():
             if not job.enabled:
                 continue
@@ -57,29 +69,53 @@ class MonitorScheduler:
                 args=[job.job_id],
             )
 
+    def _invoke_run_job(self, job: Any) -> None:
+        parameters = inspect.signature(self.run_job_fn).parameters
+        if "review_limit" in parameters or any(
+            param.kind == inspect.Parameter.VAR_KEYWORD for param in parameters.values()
+        ):
+            self.run_job_fn(
+                job.goal,
+                job.app_url,
+                job.require_approval,
+                review_limit=job.review_limit,
+            )
+        else:
+            self.run_job_fn(job.goal, job.app_url, job.require_approval)
+
     def _run_job(self, job_id: str) -> None:
-        job = self.agent_repository.get_job(job_id)
+        try:
+            job = self.agent_repository.get_job(job_id)
+        except KeyError:
+            logger.warning("监控任务 %s 已不存在，跳过本次调度", job_id)
+            return
         previous = job
         error_text: str | None = None
         try:
-            self.run_job_fn(job.goal, job.app_url, job.require_approval)
+            self._invoke_run_job(job)
             status = "completed"
         except Exception as exc:
             # 必须带 traceback 记录：只写 last_status="failed" 会让故障原因彻底丢失，
             # 线上将无法判断是采集、模型还是校验环节出错。
             status = "failed"
-            error_text = str(exc)
+            error_text = sanitize_error(exc)
             logger.exception(
                 "监控任务执行失败 job_id=%s app_url=%s goal=%s",
                 job_id,
                 job.app_url,
                 job.goal,
             )
-        updated = job.model_copy(
+        try:
+            latest = self.agent_repository.get_job(job_id)
+        except KeyError:
+            logger.warning("监控任务 %s 运行期间被删除，放弃写回状态", job_id)
+            return
+        now = datetime.now(UTC)
+        updated = latest.model_copy(
             update={
-                "last_run_at": datetime.now(UTC),
+                "last_run_at": now,
                 "last_status": status,
-                "updated_at": datetime.now(UTC),
+                "updated_at": now,
             }
         )
         self.agent_repository.save_job(updated)

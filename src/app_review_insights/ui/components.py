@@ -14,6 +14,7 @@ STATUS_LABELS = {
     "running": "运行中",
     "waiting_for_model": "等待模型恢复",
     "timed_out": "超时停止",
+    "cancelled": "已取消",
     "partial": "部分完成",
     "completed": "已完成",
     "failed": "失败",

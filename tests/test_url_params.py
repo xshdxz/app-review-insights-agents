@@ -212,3 +212,36 @@ def test_cleared_input_does_not_come_back_after_reload(tmp_path, monkeypatch):
     reloaded = _run_app(tmp_path, monkeypatch, query_params=dict(app.query_params))
     assert reloaded.session_state["input-app-url"] == ""
     assert reloaded.session_state["input-goal"] == DEMO_ANALYSIS_GOAL
+
+
+def test_limit_param_is_clamped_and_upload_traversal_is_blocked(tmp_path, monkeypatch):
+    _isolate(tmp_path, monkeypatch)
+    monkeypatch.setattr("app_review_insights.ui.main._UPLOAD_DIR", tmp_path / "uploads")
+    secret_env = tmp_path / ".env"
+    secret_env.write_text("DEEPSEEK_API_KEY=secret\n", encoding="utf-8")
+
+    app = _run_app(
+        tmp_path,
+        monkeypatch,
+        query_params={"mode": ["在线采集"], "limit": ["99999"], "upload": ["../../.env"]},
+    )
+
+    assert app.session_state["review-limit-在线采集"] == 1000
+    assert "restored-upload" not in app.session_state
+    assert not app.exception
+
+
+def test_persist_upload_uses_content_hash_prefix(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    import app_review_insights.ui.main as ui_main
+
+    monkeypatch.setattr(ui_main, "_UPLOAD_DIR", tmp_path / "uploads")
+    fake_state: dict = {}
+    monkeypatch.setattr(ui_main.st, "session_state", fake_state)
+
+    ui_main._persist_upload(SimpleNamespace(name="../evil/reviews.json", getvalue=lambda: b"[]"))
+    saved = tmp_path / "uploads" / fake_state["restored-upload"].split("\\")[-1].split("/")[-1]
+    assert saved.parent == tmp_path / "uploads"
+    assert saved.name.endswith("_reviews.json")
+    assert saved.read_bytes() == b"[]"

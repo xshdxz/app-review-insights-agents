@@ -17,6 +17,7 @@ COPY pages ./pages
 COPY scripts ./scripts
 COPY data/samples ./data/samples
 COPY data/cache ./data/cache
+COPY data/recordings ./data/recordings
 
 EXPOSE 8501
 

@@ -120,11 +120,12 @@ class RunRepository:
         返回新写入的运行；已有活跃运行则返回 `None`。
         """
         moment = now or datetime.now(UTC)
-        cutoff = (moment - timedelta(seconds=timeout_seconds)).isoformat()
         with self._immediate_session() as connection:
             rows = connection.execute(
-                "SELECT payload_json FROM runs WHERE updated_at >= ? ORDER BY updated_at DESC",
-                (cutoff,),
+                "SELECT payload_json FROM runs "
+                "WHERE json_extract(payload_json, '$.status') "
+                "IN ('pending', 'running', 'waiting_for_model') "
+                "ORDER BY updated_at DESC"
             ).fetchall()
             for row in rows:
                 existing = RunRecord.model_validate_json(row["payload_json"])
@@ -165,7 +166,7 @@ class RunRepository:
             if row is None:
                 raise KeyError(run_id)
             record = RunRecord.model_validate_json(row["payload_json"])
-            if lease.is_held(record, moment, timeout_seconds):
+            if not lease.can_resume(record, moment, timeout_seconds):
                 return None
             taken = record.model_copy(
                 update={"lease_owner": owner, "heartbeat_at": moment, "updated_at": moment}
@@ -301,7 +302,7 @@ class RunRepository:
             if row is None:
                 raise KeyError(run_id)
             record = RunRecord.model_validate_json(row["payload_json"])
-            if lease.is_held(record, moment, timeout_seconds):
+            if not lease.can_resume(record, moment, timeout_seconds):
                 return None
             requeued = record.model_copy(
                 update={
@@ -335,14 +336,14 @@ class RunRepository:
     def oldest_pending_seconds(self, *, now: datetime | None = None) -> float:
         """排队中最久的那条已经等了多久（秒）；队列空则为 0。
 
-        这个数回答的是队列指标里更该被盯的那个问题：**积压 3 条不用管，有 1 条等了
-        40 分钟必须管**。不需要额外状态——`created_at` 就够了。
+        使用 `updated_at`（入队与重新入队都会刷新它），避免把昨天暂停后今天重新入队的
+        运行误算成在队列里干等了 24 小时。
         """
         moment = now or datetime.now(UTC)
         with self._session() as connection:
             rows = connection.execute("SELECT payload_json FROM runs").fetchall()
         waits = [
-            (moment - record.created_at).total_seconds()
+            max(0.0, (moment - record.updated_at).total_seconds())
             for row in rows
             if (record := RunRecord.model_validate_json(row["payload_json"])).status
             is RunStatus.PENDING
@@ -575,6 +576,7 @@ class RunRepository:
         RunStatus.PENDING.value,
         RunStatus.RUNNING.value,
         RunStatus.WAITING.value,
+        RunStatus.TIMED_OUT.value,
     )
 
     def find_active_run(
@@ -591,11 +593,12 @@ class RunRepository:
         """
         moment = now or datetime.now(UTC)
         timeout_seconds = stale_after_minutes * 60
-        cutoff = (moment - timedelta(seconds=timeout_seconds)).isoformat()
         with self._session() as connection:
             rows = connection.execute(
-                "SELECT payload_json FROM runs WHERE updated_at >= ? ORDER BY updated_at DESC",
-                (cutoff,),
+                "SELECT payload_json FROM runs "
+                "WHERE json_extract(payload_json, '$.status') "
+                "IN ('pending', 'running', 'waiting_for_model') "
+                "ORDER BY updated_at DESC"
             ).fetchall()
         for row in rows:
             run = RunRecord.model_validate_json(row["payload_json"])
@@ -638,7 +641,7 @@ class RunRepository:
         if older_than_days < 0:
             raise ValueError("older_than_days must be non-negative")
         cutoff = ((now or datetime.now(UTC)) - timedelta(days=older_than_days)).isoformat()
-        with self._session() as connection:
+        with self._immediate_session() as connection:
             rows = connection.execute(
                 "SELECT run_id, payload_json FROM runs WHERE updated_at < ?", (cutoff,)
             ).fetchall()
@@ -658,6 +661,11 @@ class RunRepository:
                 connection.execute("DELETE FROM run_inputs WHERE run_id = ?", (run_id,))
                 connection.execute("DELETE FROM run_cancellations WHERE run_id = ?", (run_id,))
                 connection.execute("DELETE FROM runs WHERE run_id = ?", (run_id,))
+            # Agent/RAG 侧没有 run_id 的用量行也按保留期清理
+            connection.execute(
+                "DELETE FROM model_usage WHERE run_id IS NULL AND created_at < ?",
+                (cutoff,),
+            )
             # 心跳不跟运行走，按时间清理：死掉的执行者会留下一个永远不会更新的 owner
             stale = ((now or datetime.now(UTC)) - timedelta(days=1)).isoformat()
             connection.execute(

@@ -40,6 +40,8 @@ services:
     environment:
       # 定时任务只能有一个调度者：web 永远不调度，由 worker 独占（此前只靠 .env，新克隆必得"web 也在调度"或"worker 起不来"）。
       SCHEDULER_ENABLED: "false"
+      RUN_QUEUE_ENABLED: "false"
+    restart: unless-stopped
     volumes:
       - ./data:/app/data
     healthcheck:

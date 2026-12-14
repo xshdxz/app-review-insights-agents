@@ -1,10 +1,15 @@
 from __future__ import annotations
 
+import logging
 from typing import Any
+
+from pydantic import ValidationError
 
 from app_review_insights.agent.prompts import PLANNER_SYSTEM_PROMPT, render_planner_user_prompt
 from app_review_insights.agent.schemas import AgentPlan, ToolCall
 from app_review_insights.agent.tools import ToolRegistry
+
+logger = logging.getLogger("ari-agent")
 
 _DEFAULT_TOOL = "run_analysis"
 # Planner 能排进计划的工具集合。**必须与 PLANNER_SYSTEM_PROMPT 里提到的一致**：
@@ -54,14 +59,31 @@ class Planner:
         try:
             plan = self.provider.generate(
                 PLANNER_SYSTEM_PROMPT,
-                render_planner_user_prompt(goal, app_url, self.advertised_schemas()),
+                render_planner_user_prompt(
+                    goal, app_url, self.advertised_schemas(), review_limit=review_limit
+                ),
                 AgentPlan,
             )
-        except Exception:  # noqa: BLE001 - 规划失败一律回退默认计划（离线演示永不失效）
+        except Exception as exc:  # noqa: BLE001 - 规划失败一律回退默认计划（离线演示永不失效）
+            logger.warning("Planner 调用失败，回退默认计划：%s", exc)
             return default_plan(app_url, goal, review_limit)
         if plan is None or not self._is_valid(plan):
+            logger.warning("Planner 输出计划无效，回退默认计划")
             return default_plan(app_url, goal, review_limit)
+        self._pin_run_analysis_args(plan, app_url=app_url, review_limit=review_limit)
         return plan
+
+    def _pin_run_analysis_args(self, plan: AgentPlan, *, app_url: str, review_limit: int) -> None:
+        """强制锚定目标 App 与评论上限，防止模型篡改用户提交范围。"""
+        tool = self.registry.get(_DEFAULT_TOOL)
+        for call in plan.tool_calls:
+            if call.tool != _DEFAULT_TOOL:
+                continue
+            args = dict(call.arguments)
+            args["app_url"] = app_url
+            if "review_limit" in tool.parameters.model_fields:
+                args["review_limit"] = review_limit
+            call.arguments = args
 
     def _is_valid(self, plan: AgentPlan) -> bool:
         if not plan.tool_calls:
@@ -74,6 +96,12 @@ class Planner:
         run_analysis_calls = [call for call in plan.tool_calls if call.tool == _DEFAULT_TOOL]
         if len(run_analysis_calls) != 1:
             return False
+        for call in plan.tool_calls:
+            tool = self.registry.get(call.tool)
+            try:
+                tool.parameters(**call.arguments)
+            except ValidationError:
+                return False
         for call in run_analysis_calls:
             args = call.arguments
             if not args.get("app_url") or not args.get("goal"):

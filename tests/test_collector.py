@@ -299,3 +299,50 @@ def test_collector_uses_storefront_from_url():
         "https://itunes.apple.com/gb/rss/customerreviews/id=839285684/json"
         "?urlDesc=/customerreviews/id=839285684/json?retry=1"
     ]
+
+
+def test_collector_handles_single_dict_entry_and_hardens_next_url():
+    single = rss_review("only-1", "Single dict entry")
+    client = FakeHttpClient(
+        [
+            FakeResponse({"feed": {"entry": single, "link": []}}),
+        ]
+    )
+    reviews = AppStoreCollector(client=client).collect(
+        "https://apps.apple.com/us/app/example/id839285684",
+        limit=10,
+    )
+    assert [r.review_id for r in reviews] == ["only-1"]
+
+    assert (
+        AppStoreCollector._safe_next_url(
+            "https://itunes.apple.com:8443/us/rss/customerreviews/page=2/id=1/xml"
+        )
+        is None
+    )
+    assert AppStoreCollector._safe_next_url("https://itunes.apple.com/other/path") is None
+
+
+def test_collector_assigns_unique_fallback_ids_when_xml_id_is_empty():
+    xml = b"""<?xml version="1.0" encoding="utf-8"?>
+    <feed xmlns="http://www.w3.org/2005/Atom" xmlns:im="http://itunes.apple.com/rss">
+      <entry>
+        <id></id>
+        <title>A</title>
+        <content>First</content>
+        <im:rating>5</im:rating>
+        <updated>2026-01-01T00:00:00+00:00</updated>
+      </entry>
+      <entry>
+        <id></id>
+        <title>B</title>
+        <content>Second</content>
+        <im:rating>4</im:rating>
+        <updated>2026-01-01T00:00:00+00:00</updated>
+      </entry>
+    </feed>"""
+    entries, _ = AppStoreCollector._parse_xml(xml)
+    first = AppStoreCollector._map(entries[0], "app", 2, 0, "us")
+    second = AppStoreCollector._map(entries[1], "app", 2, 1, "us")
+    assert first.review_id == "apple-2-0"
+    assert second.review_id == "apple-2-1"

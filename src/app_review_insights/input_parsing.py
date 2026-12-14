@@ -48,10 +48,12 @@ def _records_from_bytes(data: bytes, filename: str) -> list[dict[str, Any]]:
                 raise InputDataError("JSON reviews 数组中的每一项都必须是对象")
             return records
         if suffix == ".csv":
-            return pd.read_csv(io.BytesIO(data)).where(pd.notna, None).to_dict("records")
+            return pd.read_csv(io.BytesIO(data), dtype=str, keep_default_na=False).to_dict(
+                "records"
+            )
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise InputDataError(f"无法解析 {suffix[1:].upper()} 文件：{exc}") from exc
-    except pd.errors.ParserError as exc:
+    except (pd.errors.ParserError, pd.errors.EmptyDataError) as exc:
         raise InputDataError(f"无法解析 CSV 文件：{exc}") from exc
 
     raise InputDataError("仅支持 .json 和 .csv 文件")
@@ -120,6 +122,10 @@ def import_reviews(data: bytes, filename: str, app_id: str) -> list[Review]:
             "发布时间",
         )
 
+        app_version = _first(record, "app_version", "version", "App 版本")
+        author = _first(record, "author", "userName", "username", "作者")
+        language = _first(record, "language", "语言")
+
         try:
             reviews.append(
                 Review(
@@ -137,21 +143,10 @@ def import_reviews(data: bytes, filename: str, app_id: str) -> list[Review]:
                     title=str(_first(record, "title", default="")),
                     content_original=str(content),
                     rating=_parse_rating(rating, index),
-                    app_version=_first(
-                        record,
-                        "app_version",
-                        "version",
-                        "App 版本",
-                    ),
-                    author=_first(
-                        record,
-                        "author",
-                        "userName",
-                        "username",
-                        "作者",
-                    ),
+                    app_version=str(app_version) if app_version is not None else None,
+                    author=str(author) if author is not None else None,
                     published_at=_parse_datetime(published, index),
-                    language=_first(record, "language", "语言"),
+                    language=str(language) if language is not None else None,
                     source=f"import:{suffix[1:]}",
                 )
             )

@@ -34,6 +34,7 @@ SAMPLE_ROWS = 500
 
 def _connect(path: Path) -> sqlite3.Connection:
     connection = sqlite3.connect(path)
+    connection.execute("PRAGMA busy_timeout = 5000")
     connection.row_factory = sqlite3.Row
     return connection
 
@@ -49,7 +50,11 @@ def list_tables(connection: sqlite3.Connection) -> list[str]:
 
 
 def table_digest(connection: sqlite3.Connection, table: str, limit: int = SAMPLE_ROWS) -> str:
-    rows = connection.execute(f"SELECT * FROM {table} ORDER BY rowid LIMIT {limit}").fetchall()
+    quoted = f'"{table}"'
+    try:
+        rows = connection.execute(f"SELECT * FROM {quoted} ORDER BY rowid LIMIT {limit}").fetchall()
+    except sqlite3.OperationalError:
+        rows = connection.execute(f"SELECT * FROM {quoted} ORDER BY 1 LIMIT {limit}").fetchall()
     payload = "\x1f".join(",".join(str(value) for value in row) for row in rows)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
@@ -73,9 +78,10 @@ def verify(source: Path, restored: Path) -> list[str]:
             return problems
 
         for table in source_tables:
-            source_count = source_connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+            quoted = f'"{table}"'
+            source_count = source_connection.execute(f"SELECT COUNT(*) FROM {quoted}").fetchone()[0]
             restored_count = restored_connection.execute(
-                f"SELECT COUNT(*) FROM {table}"
+                f"SELECT COUNT(*) FROM {quoted}"
             ).fetchone()[0]
             if source_count != restored_count:
                 problems.append(
@@ -106,8 +112,8 @@ def backup(source: Path, destination: Path) -> None:
 def restore(backup_path: Path, destination: Path) -> None:
     """从备份恢复到目标路径——**从备份**，不是从原库复制：后者证明不了备份可用。"""
     destination.parent.mkdir(parents=True, exist_ok=True)
-    if destination.exists():
-        destination.unlink()
+    for candidate in (destination, Path(f"{destination}-wal"), Path(f"{destination}-shm")):
+        candidate.unlink(missing_ok=True)
     backup(source=backup_path, destination=destination)
 
 

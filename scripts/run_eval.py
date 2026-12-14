@@ -396,8 +396,11 @@ def main() -> None:
         return
 
     settings = load_settings()
-    if not settings.deepseek_api_key:
-        raise SystemExit("未配置 DEEPSEEK_API_KEY，无法运行实时 Prompt 评测。")
+    if not settings.model_available:
+        raise SystemExit(
+            "未配置可用的模型密钥或 MODEL_ENABLED=false，无法运行实时 Prompt 评测"
+            "（请设置 DEEPSEEK_API_KEY / MODEL_API_KEY）。"
+        )
     # 评测也要记账：此前 --live 不记录任何用量，"这次评测花了多少钱"无从回答——而
     # "扩评测集 / 跑稳定性要花多少"恰恰是最该先知道的事。用量落进与流水线同一张表
     # （stage="eval"），日预算因此把评测花费也算进去，符合"这是真花掉的钱"。

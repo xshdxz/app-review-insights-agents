@@ -36,6 +36,7 @@ from fastapi.responses import PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field, model_validator
 
 from app_review_insights.config import Settings, load_settings
+from app_review_insights.errors import ConcurrentRunError, InputDataError, sanitize_error
 from app_review_insights.factory import build_pipeline_services
 from app_review_insights.input_parsing import import_reviews
 from app_review_insights.models import AnalysisRequest, RunRecord, RunStatus, SourceType, Stage
@@ -74,7 +75,7 @@ RESULT_STAGES = (
 class RunSubmission(BaseModel):
     """提交一次分析。至少要给一样输入：在线采集地址，或直接给评论。"""
 
-    analysis_goal: str = Field(min_length=1, max_length=2000)
+    analysis_goal: str = Field(min_length=3, max_length=2000)
     app_url: str | None = None
     review_limit: int = Field(default=200, ge=100, le=1000)
     #: 与界面 JSON 导入同构的评论数组——复用 import_reviews 这一条校验路径，
@@ -169,7 +170,9 @@ def create_app(
                 ),
             )
         expected = f"Bearer {settings.api_token}"
-        if not secrets.compare_digest(authorization or "", expected):
+        if not secrets.compare_digest(
+            (authorization or "").encode("utf-8"), expected.encode("utf-8")
+        ):
             raise HTTPException(status_code=401, detail="API_TOKEN 不正确")
 
     app = FastAPI(
@@ -230,21 +233,28 @@ def create_app(
                 detail=f"队列积压已达上限（{depth}/{settings.api_max_queue_depth}），请稍后再试",
             )
 
-        request = AnalysisRequest(
-            source_type=SourceType.JSON if payload.reviews else SourceType.ONLINE,
-            analysis_goal=payload.analysis_goal,
-            app_url=payload.app_url,
-            review_limit=payload.review_limit,
-        )
-        imported = None
-        if payload.reviews:
-            raw = json.dumps(payload.reviews, ensure_ascii=False).encode("utf-8")
-            imported = import_reviews(raw, "api-submission.json", app_id="api")
+        try:
+            request = AnalysisRequest(
+                source_type=SourceType.JSON if payload.reviews else SourceType.ONLINE,
+                analysis_goal=payload.analysis_goal,
+                app_url=payload.app_url,
+                review_limit=payload.review_limit,
+            )
+            imported = None
+            if payload.reviews:
+                raw = json.dumps(payload.reviews, ensure_ascii=False).encode("utf-8")
+                imported = import_reviews(raw, "api-submission.json", app_id="api")
+        except (InputDataError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=sanitize_error(exc)) from exc
         orchestrator = AnalysisOrchestrator(pipeline)
         try:
             run = orchestrator.enqueue(request, imported_reviews=imported)
-        except Exception as exc:  # ConcurrentRunError 等域内错误一律转成 409
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ConcurrentRunError as exc:
+            raise HTTPException(status_code=409, detail=sanitize_error(exc)) from exc
+        except (InputDataError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=sanitize_error(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=409, detail=sanitize_error(exc)) from exc
         return _summary(run, repository)
 
     @app.get("/v1/runs/{run_id}", response_model=RunDetail)
@@ -273,7 +283,12 @@ def create_app(
                     seen += 1
                     data = json.dumps(_event_payload(event), ensure_ascii=False)
                     yield f"event: stage\ndata: {data}\n\n"
-                if repository.get_run(run_id).status not in ACTIVE_STATUSES:
+                try:
+                    status = repository.get_run(run_id).status
+                except KeyError:
+                    yield "event: done\ndata: {}\n\n"
+                    return
+                if status not in ACTIVE_STATUSES:
                     # 跑到终态就主动收尾，不等客户端断开
                     yield "event: done\ndata: {}\n\n"
                     return

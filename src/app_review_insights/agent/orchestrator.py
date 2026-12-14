@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -14,8 +15,11 @@ from uuid import uuid4
 from app_review_insights.agent.reviewer import Reviewer
 from app_review_insights.agent.schemas import AgentEvent
 from app_review_insights.agent.tools import ToolRegistry
-from app_review_insights.models import AgentRun, AgentRunStatus
+from app_review_insights.errors import sanitize_error
+from app_review_insights.models import AgentRun, AgentRunStatus, RunStatus
 from app_review_insights.storage.agent_repository import AgentRepository
+
+logger = logging.getLogger("ari-agent")
 
 
 def _event_path(agent_repository: AgentRepository) -> Path:
@@ -23,6 +27,7 @@ def _event_path(agent_repository: AgentRepository) -> Path:
 
 
 def _log_event(path: Path, event: AgentEvent) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as f:
         f.write(event.model_dump_json() + "\n")
 
@@ -46,12 +51,15 @@ class AgentOrchestrator:
 
     def _emit_event(self, log_path: Path, event: AgentEvent) -> None:
         """写 JSONL 文件 + 通知 on_event 回调（UI 实时可见性）。"""
-        _log_event(log_path, event)
+        try:
+            _log_event(log_path, event)
+        except OSError as exc:
+            logger.warning("写入 Agent 事件日志失败（%s）：%s", log_path, exc)
         if self.on_event is not None:
             try:
                 self.on_event(event)
-            except Exception:  # noqa: BLE001 - 回调不应阻断编排流程
-                pass
+            except Exception as exc:  # noqa: BLE001 - 回调不应阻断编排流程
+                logger.warning("Agent 事件回调执行失败：%s", exc)
 
     def run(
         self,
@@ -92,19 +100,20 @@ class AgentOrchestrator:
             )
             return agent_run
         except Exception as exc:  # noqa: BLE001 - 编排器兜底
+            safe_error = sanitize_error(exc, max_length=500)
             self._emit_event(
                 log_path,
                 AgentEvent(
                     run_id=agent_run.run_id,
                     step="error",
-                    detail={"error": str(exc)[:500]},
+                    detail={"error": safe_error},
                     timestamp=datetime.now(UTC),
                 ),
             )
             agent_run = self._update(
                 agent_run,
                 status=AgentRunStatus.FAILED,
-                error=str(exc)[:500],
+                error=safe_error,
             )
             return agent_run
 
@@ -134,7 +143,17 @@ class AgentOrchestrator:
         analysis_run_id: str | None = None
         for call in plan.tool_calls:
             tc = time.monotonic()
-            result = self.registry.invoke(call.tool, **call.arguments)
+            if call.tool == "run_analysis":
+                result = self.registry.invoke(call.tool, **call.arguments)
+            else:
+                try:
+                    result = self.registry.invoke(call.tool, **call.arguments)
+                except Exception as exc:  # noqa: BLE001 - 补充工具失败不应抹掉已产出的主分析
+                    safe_tool_error = sanitize_error(exc, max_length=300)
+                    logger.warning(
+                        "补充工具 %s 执行失败（继续后续流程）：%s", call.tool, safe_tool_error
+                    )
+                    result = {"error": safe_tool_error}
             result_summary = (
                 {k: str(v)[:100] for k, v in result.items()}
                 if isinstance(result, dict)
@@ -232,6 +251,23 @@ class AgentOrchestrator:
                     status=AgentRunStatus.FAILED,
                     error=f"复核未通过（已达最大轮数）：{verdict.feedback}",
                 )
+            pipeline_status = self._analysis_status(analysis_run_id)
+            if pipeline_status is not None and pipeline_status != RunStatus.COMPLETED:
+                reason = f"上游分析未完成（状态：{pipeline_status.value}），停止重做"
+                self._emit_event(
+                    log_path,
+                    AgentEvent(
+                        run_id=agent_run.run_id,
+                        step="finalize",
+                        detail={"outcome": "failed", "reason": reason},
+                        timestamp=datetime.now(UTC),
+                    ),
+                )
+                return self._update(
+                    agent_run,
+                    status=AgentRunStatus.FAILED,
+                    error=f"复核未通过（{reason}）：{verdict.feedback}",
+                )
             # 重做：把反馈并入目标，重新分析
             self._emit_event(
                 log_path,
@@ -259,6 +295,15 @@ class AgentOrchestrator:
             status=AgentRunStatus.FAILED,
             error="复核循环意外结束",
         )
+
+    def _analysis_status(self, analysis_run_id: str) -> RunStatus | None:
+        repository = getattr(self.reviewer, "repository", None)
+        if repository is None:
+            return None
+        try:
+            return repository.get_run(analysis_run_id).status
+        except KeyError:
+            return None
 
     def _update(self, agent_run: AgentRun, **updates: Any) -> AgentRun:
         updates["updated_at"] = datetime.now(UTC)

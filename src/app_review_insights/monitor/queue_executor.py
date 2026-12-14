@@ -15,9 +15,9 @@ from __future__ import annotations
 
 import logging
 import threading
-import time
 from collections.abc import Callable
 
+from app_review_insights.errors import sanitize_error
 from app_review_insights.models import RunRecord, RunStatus
 from app_review_insights.monitor.health import HealthState
 from app_review_insights.pipeline.orchestrator import AnalysisOrchestrator, PipelineServices
@@ -56,7 +56,7 @@ def execute_once(
     except Exception as exc:
         # 起不来就如实判失败：留在"排队中且被我持有"的状态，既不会被别人接手，
         # 又会在重启后被反复重试（毒丸）。
-        repository.fail_run(claimed.run_id, error=str(exc))
+        repository.fail_run(claimed.run_id, error=sanitize_error(exc))
         raise
     orchestrator = AnalysisOrchestrator(services, max_duration_seconds=max_duration_seconds)
     return orchestrator.run_claimed(claimed)
@@ -73,42 +73,60 @@ def serve_forever(
     max_duration_seconds: float | None = None,
     heartbeat_seconds: float = HEARTBEAT_INTERVAL_SECONDS,
 ) -> None:
-    """常驻循环：认领 → 执行 → 记结果；空队列就等着，下一轮再看。"""
-    last_heartbeat = 0.0
-    while not stop_event.is_set():
-        moment = time.monotonic()
-        if moment - last_heartbeat >= heartbeat_seconds:
-            try:
-                repository.record_executor_heartbeat(lease.make_owner())
-            except Exception:
-                # 报到失败不该让执行者停摆：它只是界面用来判断"有没有人消费"的信号
-                logger.warning("执行者心跳写入失败", exc_info=True)
-            last_heartbeat = moment
+    """常驻循环：认领 → 执行 → 记结果；期间由守护线程持续刷新执行者心跳。"""
+    owner = lease.make_owner()
+
+    def _emit_heartbeat() -> None:
         try:
-            executed = execute_once(
-                repository,
-                services_factory,
-                lease_timeout_seconds=lease_timeout_seconds,
-                max_duration_seconds=max_duration_seconds,
-            )
+            repository.record_executor_heartbeat(owner)
         except Exception:
-            # 单条运行出错不能弄死整个执行者：下一个提交还得有人接
-            logger.exception("执行排队运行时出错（继续下一轮）")
-            state.record_job(success=False)
-            stop_event.wait(poll_seconds)
-            continue
+            # 报到失败不该让执行者停摆：它只是界面用来判断"有没有人消费"的信号
+            logger.warning("执行者心跳写入失败", exc_info=True)
 
-        if executed is None:
-            stop_event.wait(poll_seconds)
-            continue
+    hb_stop = threading.Event()
 
-        if executed.status is RunStatus.COMPLETED:
-            state.record_job(success=True)
-        elif executed.status is RunStatus.FAILED:
-            state.record_job(success=False)
-        # 其余状态（WAITING / PARTIAL / CANCELLED）不计入任务成败：它们不是"任务失败"，
-        # 混进去会让 AriJobFailures 告警与任务成功率 SLI 一起失去意义。
-        logger.info("运行 %s 结束：%s", executed.run_id, executed.status.value)
+    def _heartbeat_loop() -> None:
+        interval = max(heartbeat_seconds, 0.2)
+        while not hb_stop.wait(interval) and not stop_event.is_set():
+            _emit_heartbeat()
+
+    _emit_heartbeat()
+    hb_thread = threading.Thread(
+        target=_heartbeat_loop,
+        name="ari-queue-heartbeat",
+        daemon=True,
+    )
+    hb_thread.start()
+    try:
+        while not stop_event.is_set():
+            try:
+                executed = execute_once(
+                    repository,
+                    services_factory,
+                    lease_timeout_seconds=lease_timeout_seconds,
+                    max_duration_seconds=max_duration_seconds,
+                )
+            except Exception:
+                # 单条运行出错不能弄死整个执行者：下一个提交还得有人接
+                logger.exception("执行排队运行时出错（继续下一轮）")
+                state.record_job(success=False)
+                stop_event.wait(poll_seconds)
+                continue
+
+            if executed is None:
+                stop_event.wait(poll_seconds)
+                continue
+
+            if executed.status is RunStatus.COMPLETED:
+                state.record_job(success=True)
+            elif executed.status is RunStatus.FAILED:
+                state.record_job(success=False)
+            # 其余状态（WAITING / PARTIAL / CANCELLED）不计入任务成败：它们不是"任务失败"，
+            # 混进去会让 AriJobFailures 告警与任务成功率 SLI 一起失去意义。
+            logger.info("运行 %s 结束：%s", executed.run_id, executed.status.value)
+    finally:
+        hb_stop.set()
+        hb_thread.join(timeout=1.0)
 
 
 def start_queue_executor(

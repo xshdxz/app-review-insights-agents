@@ -148,3 +148,20 @@ def test_concurrent_error_is_user_facing():
     from app_review_insights.errors import AppReviewInsightsError
 
     assert issubclass(ConcurrentRunError, AppReviewInsightsError)
+
+
+@pytest.mark.parametrize("status", [RunStatus.PENDING, RunStatus.WAITING])
+def test_acquire_run_blocks_aged_pending_and_waiting_runs(repo, status):
+    repo.save_run(_run("r-old", status=status, age_minutes=120))
+    candidate = _run("r-new", status=RunStatus.PENDING, age_minutes=0)
+
+    assert repo.acquire_run(candidate, timeout_seconds=300.0) is None
+    assert repo.find_active_run(APP, stale_after_minutes=5).run_id == "r-old"
+
+
+@pytest.mark.parametrize("status", [RunStatus.COMPLETED, RunStatus.FAILED, RunStatus.PARTIAL])
+def test_take_over_and_requeue_refuse_terminal_runs(repo, status):
+    repo.save_run(_run("r-done", status=status))
+
+    assert repo.take_over("r-done", owner="w:1:x", timeout_seconds=300.0) is None
+    assert repo.requeue("r-done", timeout_seconds=300.0) is None

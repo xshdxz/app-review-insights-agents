@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from app_review_insights.agent.schemas import ReviewVerdict
 from app_review_insights.models import RunStatus, Stage, ValidationReport
 from app_review_insights.storage.repository import RunRepository
+
+logger = logging.getLogger("ari-agent")
 
 _REVIEWER_SYSTEM_PROMPT = (
     "你是产品情报系统的复核 Agent。检查分析结果是否覆盖用户目标。"
@@ -68,9 +71,10 @@ class Reviewer:
             return ReviewVerdict(approved=False, feedback="缺少追溯校验结果")
         try:
             report = ValidationReport.model_validate(trace_output)
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
             # 追溯校验输出格式异常（非合法 ValidationReport）时按证据无效处理，
             # 复核拒绝，而不是让解析错误向上传播中断流程。
+            logger.warning("追溯校验结果解析失败（run_id=%s）：%s", analysis_run_id, exc)
             return ReviewVerdict(approved=False, feedback="追溯校验结果格式异常")
         if not report.valid:
             issues = "; ".join(issue.message for issue in report.issues[:3])
@@ -86,16 +90,20 @@ class Reviewer:
                 _render_review_prompt(goal, findings),
                 ReviewVerdict,
             )
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
             # 确定性检查已全部通过，LLM 抽查属增强性复核；
             # 任何模型侧失败都降级为通过（approved），保证复核流程可继续。
+            logger.warning(
+                "LLM 复核抽查失败，降级为确定性通过（run_id=%s）：%s", analysis_run_id, exc
+            )
             return ReviewVerdict(approved=True, feedback="")
 
     def _load_findings(self, analysis_run_id: str) -> str:
         """读取已校验的发现摘要，让 LLM 复核时能看到证据边界。"""
         try:
             output = self.repository.get_output(analysis_run_id, Stage.VALIDATE_FINDINGS)
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("读取发现摘要失败（run_id=%s）：%s", analysis_run_id, exc)
             return ""
         if not output:
             return ""

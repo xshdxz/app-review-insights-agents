@@ -358,3 +358,51 @@ def test_agent_run_on_event_callback_fires(tmp_path):
     assert steps[0] == "plan"
     assert "tool_call" in steps
     assert steps[-1] == "finalize"
+
+
+def test_agent_run_continues_when_supplementary_tool_fails(tmp_path):
+    agent_repo = AgentRepository(tmp_path / "agent.sqlite3")
+    plan = AgentPlan(
+        rationale="r",
+        tool_calls=[
+            ToolCall(tool="run_analysis", arguments={"goal": "g", "app_url": "u"}),
+            ToolCall(tool="query_corpus", arguments={"question": "q"}),
+        ],
+    )
+
+    class _PartialFailRegistry:
+        def invoke(self, name, **kwargs):
+            if name == "query_corpus":
+                raise RuntimeError("FTS temporarily unavailable")
+            return {"run_id": "run-1", "status": "completed"}
+
+    result = AgentOrchestrator(
+        planner=_FakePlanner(plan),
+        registry=_PartialFailRegistry(),
+        reviewer=_FakeReviewer([_Verdict(True)]),
+        agent_repository=agent_repo,
+    ).run("g", "https://apps.apple.com/us/app/x/id1")
+
+    assert result.status == AgentRunStatus.COMPLETED
+
+
+def test_agent_run_stops_redo_when_upstream_pipeline_failed(tmp_path):
+    from app_review_insights.agent.reviewer import Reviewer
+
+    agent_repo = AgentRepository(tmp_path / "agent.sqlite3")
+    run_repo = RunRepository(tmp_path / "runs.sqlite3")
+    run_repo.save_run(_completed_run("run-failed").model_copy(update={"status": RunStatus.FAILED}))
+    registry = _FakeRegistry(["run-failed", "should-not-run"])
+    orchestrator = AgentOrchestrator(
+        planner=_FakePlanner(),
+        registry=registry,
+        reviewer=Reviewer(None, run_repo, max_rounds=2),
+        agent_repository=agent_repo,
+        max_review_rounds=2,
+    )
+
+    result = orchestrator.run("g", "https://apps.apple.com/us/app/x/id1")
+
+    assert result.status == AgentRunStatus.FAILED
+    assert len(registry.calls) == 1
+    assert "停止重做" in result.error

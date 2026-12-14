@@ -250,3 +250,48 @@ def test_openapi_route_table_is_frozen(tmp_path, monkeypatch):
     # 写端点的受理码也是契约的一部分：202 表示"已受理但还没跑"
     assert "202" in paths["/v1/runs"]["post"]["responses"]
     assert "202" in paths["/v1/runs/{run_id}/cancel"]["post"]["responses"]
+
+
+def test_api_rejects_malformed_reviews_with_422_and_non_ascii_token_with_401(tmp_path, monkeypatch):
+    client, _, _ = make_api(tmp_path, monkeypatch, API_TOKEN="非ASCII令牌")
+
+    bad_token = client.post(
+        "/v1/runs",
+        json={"analysis_goal": "分析订阅转化问题", "reviews": REVIEWS},
+        headers={"Authorization": "Bearer ascii-wrong"},
+    )
+    assert bad_token.status_code == 401
+
+    client2, _, _ = make_api(tmp_path, monkeypatch)
+    short_goal = client2.post(
+        "/v1/runs",
+        json={"analysis_goal": "x", "reviews": REVIEWS},
+        headers=AUTH,
+    )
+    assert short_goal.status_code == 422
+
+    bad_reviews = client2.post(
+        "/v1/runs",
+        json={"analysis_goal": "分析订阅转化问题", "reviews": [{"rating": 1}]},
+        headers=AUTH,
+    )
+    assert bad_reviews.status_code == 422
+
+
+def test_api_main_entrypoint_wires_settings_and_binds_uvicorn(tmp_path, monkeypatch):
+    from unittest.mock import MagicMock
+
+    import app_review_insights.api.__main__ as api_main
+
+    monkeypatch.setenv("DATABASE_PATH", str(tmp_path / "runs.sqlite3"))
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "")
+    monkeypatch.setenv("ARI_API_HOST", "127.0.0.1")
+    monkeypatch.setenv("ARI_API_PORT", "8123")
+    mock_run = MagicMock()
+    monkeypatch.setattr(api_main.uvicorn, "run", mock_run)
+
+    api_main.main()
+
+    mock_run.assert_called_once()
+    assert mock_run.call_args.kwargs["host"] == "127.0.0.1"
+    assert mock_run.call_args.kwargs["port"] == 8123

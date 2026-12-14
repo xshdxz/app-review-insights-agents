@@ -38,12 +38,23 @@ def to_json_bytes(payload: Any) -> bytes:
     return json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
 
 
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _safe_csv_cell(value: Any) -> Any:
+    if isinstance(value, str) and value.startswith(_CSV_FORMULA_PREFIXES):
+        return "'" + value
+    return value
+
+
 def rows_to_csv_bytes(rows: list[dict[str, Any]]) -> bytes:
     if not rows:
         return b""
 
+    fieldnames = list(rows[0])
+    safe_rows = [{key: _safe_csv_cell(row.get(key)) for key in fieldnames} for row in rows]
     buffer = io.StringIO(newline="")
-    writer = csv.DictWriter(buffer, fieldnames=list(rows[0]))
+    writer = csv.DictWriter(buffer, fieldnames=fieldnames)
     writer.writeheader()
-    writer.writerows(rows)
+    writer.writerows(safe_rows)
     return buffer.getvalue().encode("utf-8-sig")

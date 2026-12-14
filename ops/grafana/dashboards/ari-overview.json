@@ -301,7 +301,7 @@
         "x": 0,
         "y": 18
       },
-      "timeFrom": "now-15m",
+      "timeFrom": "15m",
       "fieldConfig": {
         "defaults": {
           "unit": "s",
@@ -357,7 +357,7 @@
         "x": 12,
         "y": 18
       },
-      "timeFrom": "now-5m",
+      "timeFrom": "5m",
       "fieldConfig": {
         "defaults": {
           "color": {

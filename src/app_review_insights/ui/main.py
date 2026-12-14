@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import logging
 import os
+import threading
 from collections.abc import Callable
 from pathlib import Path
 
@@ -94,11 +95,15 @@ def _restore_inputs_from_query_params() -> None:
         st.session_state["source-mode"] = params["mode"]
     if "limit" in params and params["limit"].isdigit():
         mode = st.session_state.get("source-mode", "在线采集")
-        st.session_state[f"review-limit-{mode}"] = int(params["limit"])
+        clamped = max(100, min(1000, int(params["limit"])))
+        st.session_state[f"review-limit-{mode}"] = clamped
     if "upload" in params:
-        saved = _UPLOAD_DIR / str(params["upload"])
-        if saved.exists():
-            st.session_state["restored-upload"] = str(saved)
+        raw_name = Path(str(params["upload"])).name
+        if raw_name:
+            upload_root = _UPLOAD_DIR.resolve()
+            saved = (upload_root / raw_name).resolve()
+            if saved.parent == upload_root and saved.is_file():
+                st.session_state["restored-upload"] = str(saved)
 
 
 def _sync_inputs_to_query_params(
@@ -154,14 +159,18 @@ def _persist_upload(upload) -> None:
     if restored and Path(restored).name == upload.name:
         return
     _UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
-    target = _UPLOAD_DIR / f"{upload.name}"
+    raw_bytes = upload.getvalue()
+    digest = hashlib.sha256(raw_bytes).hexdigest()[:12]
+    safe_name = Path(upload.name).name
+    target = _UPLOAD_DIR / f"{digest}_{safe_name}"
     if not target.exists():
-        target.write_bytes(upload.getvalue())
+        target.write_bytes(raw_bytes)
     st.session_state["restored-upload"] = str(target)
 
 
 #: 健康端点只启动一次。Streamlit 每次交互都会重跑脚本，不防就会起一堆服务器。
 _health_server_started = False
+_health_server_lock = threading.Lock()
 
 
 def _ensure_health_server(settings: Settings, repository: RunRepository) -> None:
@@ -179,33 +188,43 @@ def _ensure_health_server(settings: Settings, repository: RunRepository) -> None
     global _health_server_started
     if _health_server_started:
         return
-    state = HealthState(
-        duration_stats=lambda: {
-            "stage": repository.stage_timing_summary(),
-            "model": repository.model_latency_summary(),
-        },
-        # web 进程答不了「有没有执行者」（它不消费队列），但积压数是读库就有的
-        queue_stats=lambda: {"depth": repository.queue_depth()},
-    )
-    try:
-        start_health_server(state, host=settings.web_health_host, port=settings.web_health_port)
-    except Exception:
-        logging.getLogger("ari-web").warning("web 健康端点启动失败（不影响应用）", exc_info=True)
-        return
-    _health_server_started = True
+    with _health_server_lock:
+        if _health_server_started:
+            return
+        state = HealthState(
+            duration_stats=lambda: {
+                "stage": repository.stage_timing_summary(),
+                "model": repository.model_latency_summary(),
+            },
+            # web 进程答不了「有没有执行者」（不消费队列），传 None 避免输出假零
+            queue_stats=None,
+        )
+        try:
+            start_health_server(state, host=settings.web_health_host, port=settings.web_health_port)
+        except Exception:
+            logging.getLogger("ari-web").warning(
+                "web 健康端点启动失败（不影响应用）", exc_info=True
+            )
+            return
+        state.set_ready(True)
+        _health_server_started = True
 
 
 #: 追踪同样只装配一次。
 _tracing_configured = False
+_tracing_lock = threading.Lock()
 
 
-def _ensure_tracing() -> None:
+def _ensure_tracing(endpoint: str | None = None) -> None:
     """装配三层追踪（可选依赖；没装就是 no-op，不影响任何行为）。"""
     global _tracing_configured
     if _tracing_configured:
         return
-    _tracing_configured = True
-    configure_tracing()
+    with _tracing_lock:
+        if _tracing_configured:
+            return
+        _tracing_configured = True
+        configure_tracing(endpoint=endpoint)
 
 
 def build_services(use_fake_provider: bool = False) -> PipelineServices:
@@ -580,8 +599,11 @@ def _render_input_form(settings: Settings, model_ready: bool, *, demo_replay: bo
             _persist_upload(upload)
             if upload is None and st.session_state.get("restored-upload"):
                 restored = Path(st.session_state["restored-upload"])
-                st.info(f"已恢复上传文件：{restored.name}")
-                upload = _RecoveredUpload(restored)
+                if restored.is_file():
+                    st.info(f"已恢复上传文件：{restored.name}")
+                    upload = _RecoveredUpload(restored)
+                else:
+                    st.session_state.pop("restored-upload", None)
         submitted = st.button(
             "开始分析",
             type="primary",
@@ -672,6 +694,17 @@ def _render_demo_archive() -> None:
             st.write("缓存标签校验：`已通过`")
 
 
+def _load_run_or_clear(repository: RunRepository, run_id: str | None) -> RunRecord | None:
+    if not run_id:
+        return None
+    try:
+        return repository.get_run(run_id)
+    except KeyError:
+        st.session_state.pop("run_id", None)
+        st.session_state.pop("pending_resume", None)
+        return None
+
+
 def main() -> None:
     st.set_page_config(
         page_title="证据审阅工作台 · App Review Insights",
@@ -694,7 +727,7 @@ def main() -> None:
     _initialize_session_state(services.repository)
     _ensure_health_server(settings, services.repository)
     # 追踪未启用（没装可选 extra）时这里什么都不做
-    _ensure_tracing()
+    _ensure_tracing(endpoint=settings.otel_exporter_otlp_endpoint)
     # 浏览器刷新会清空 session_state：从 URL 参数恢复输入，保持中断前的页面。
     _restore_inputs_from_query_params()
     model_state = _model_state(settings)
@@ -781,9 +814,13 @@ def main() -> None:
                 else:
                     if settings.execution_mode == "queued":
                         # 提交即撒手：执行者是另一个进程，页面关掉也不影响这次运行
-                        queued = _enqueue_analysis(services, request, imported_reviews)
-                        st.session_state["run_id"] = queued.run_id
-                        st.rerun()
+                        try:
+                            queued = _enqueue_analysis(services, request, imported_reviews)
+                        except (InputDataError, ConcurrentRunError, ValueError) as exc:
+                            st.error(str(exc), icon=":material/warning:")
+                        else:
+                            st.session_state["run_id"] = queued.run_id
+                            st.rerun()
                     else:
                         live_status = st.status("正在执行分析工作流", expanded=True)
                         run = _run_analysis(
@@ -799,19 +836,19 @@ def main() -> None:
                         _update_live_status(live_status, run)
 
         run_id = st.session_state.get("run_id")
-        if run_id:
-            run = services.repository.get_run(run_id)
-            events = services.repository.list_events(run_id)
+        run = _load_run_or_clear(services.repository, run_id)
+        if run is not None:
+            events = services.repository.list_events(run.run_id)
             st.subheader("当前档案", anchor=False)
             if not run.is_live:
                 # 结果视图沿用同一套 is_live/mode 标注（设计文档 §7）：回放跑出来的结果
                 # 与实时结果在页面上要分得开，下载下来的四件产物也带同一组标注。
                 st.badge("回放运行", color="orange", icon=":material/replay:")
                 st.badge("非实时", color="gray", icon=":material/cloud_off:")
-            render_result_tabs(services.repository, run_id, events)
+            render_result_tabs(services.repository, run.run_id, events)
             _render_downloads(
-                build_downloads(services.repository, run_id),
-                key_prefix=f"run-{run_id}",
+                build_downloads(services.repository, run.run_id),
+                key_prefix=f"run-{run.run_id}",
             )
         else:
             with st.container(border=True):
@@ -820,9 +857,9 @@ def main() -> None:
 
     with right:
         run_id = st.session_state.get("run_id")
-        if run_id:
-            run = services.repository.get_run(run_id)
-            events = services.repository.list_events(run_id)
+        run = _load_run_or_clear(services.repository, run_id)
+        if run is not None:
+            events = services.repository.list_events(run.run_id)
             pending = st.session_state.get("pending_resume")
             # 与编排器共用同一个判定（storage/lease.can_resume）：此前界面和编排器
             # 各写一份状态元组，两边一旦漂移就会出现"按钮能点、点下去什么都不做"。
@@ -850,25 +887,31 @@ def main() -> None:
                         imported = _reviews_for_resume(
                             services, run, upload, demo_replay=demo_replay
                         )
-                    except InputDataError as exc:
+                    except (InputDataError, FileNotFoundError) as exc:
                         st.session_state.pop("pending_resume", None)
                         st.error(str(exc), icon=":material/input:")
                     else:
                         resume_status = st.status("正在从检查点继续…", expanded=True)
                         st.caption(f"运行 ID：`{run.run_id}`")
-                        resumed = _resume_analysis(
-                            services,
-                            run.run_id,
-                            event_writer=lambda event: resume_status.write(
-                                format_event_message(event.message)
-                            ),
-                            imported_reviews=imported,
-                        )
-                        st.session_state.pop("pending_resume", None)
-                        st.session_state["run_id"] = resumed.run_id
-                        _record_model_success(services.repository, resumed.run_id, settings)
-                        _update_live_status(resume_status, resumed)
-                        st.rerun()
+                        try:
+                            resumed = _resume_analysis(
+                                services,
+                                run.run_id,
+                                event_writer=lambda event: resume_status.write(
+                                    format_event_message(event.message)
+                                ),
+                                imported_reviews=imported,
+                            )
+                        except (ConcurrentRunError, KeyError, InputDataError) as exc:
+                            st.session_state.pop("pending_resume", None)
+                            resume_status.update(label="无法继续运行", state="error")
+                            st.error(str(exc), icon=":material/warning:")
+                        else:
+                            st.session_state.pop("pending_resume", None)
+                            st.session_state["run_id"] = resumed.run_id
+                            _record_model_success(services.repository, resumed.run_id, settings)
+                            _update_live_status(resume_status, resumed)
+                            st.rerun()
             else:
                 render_run_status(
                     run,

@@ -117,7 +117,15 @@ class AppStoreCollector:
             return cls._parse_xml(response.content)
 
         feed = payload.get("feed", {}) if isinstance(payload, dict) else {}
-        entries = feed.get("entry", []) or []
+        if not isinstance(feed, dict):
+            feed = {}
+        raw_entries = feed.get("entry", []) or []
+        if isinstance(raw_entries, dict):
+            entries = [raw_entries]
+        elif isinstance(raw_entries, list):
+            entries = [entry for entry in raw_entries if isinstance(entry, dict)]
+        else:
+            entries = []
         next_url = cls._next_link(feed.get("link", []))
         return entries, next_url
 
@@ -177,7 +185,12 @@ class AppStoreCollector:
         if not value:
             return None
         parsed = urlparse(value)
-        if parsed.scheme != "https" or parsed.hostname != "itunes.apple.com":
+        if (
+            parsed.scheme != "https"
+            or parsed.hostname != "itunes.apple.com"
+            or parsed.port not in (None, 443)
+            or "/rss/customerreviews/" not in parsed.path
+        ):
             return None
         return value
 
@@ -224,7 +237,7 @@ class AppStoreCollector:
         author = item.get("author", {})
         author_name = cls._label(author, "name") if isinstance(author, dict) else None
         return Review(
-            review_id=str(cls._label(item, "id", f"apple-{page}-{index}")),
+            review_id=str(cls._label(item, "id") or f"apple-{page}-{index}"),
             app_id=app_id,
             storefront=storefront,
             title=str(cls._label(item, "title", "")),

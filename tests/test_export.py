@@ -396,3 +396,23 @@ def test_export_demo_run_writes_non_live_pipeline_outputs(tmp_path):
     downloads = build_demo_downloads(demo)
     assert "REQ-001" in downloads["prd"].decode("utf-8")
     assert "TC-001" in downloads["traceability"].decode("utf-8-sig")
+
+
+def test_csv_export_neutralizes_formula_injection_prefixes():
+    csv_text = rows_to_csv_bytes(
+        [
+            {
+                "a": "=CMD|'/C calc'!A0",
+                "b": "+SUM(1,2)",
+                "c": "-1+1",
+                "d": "@SUM(1)",
+                "e": "normal",
+            }
+        ]
+    ).decode("utf-8-sig")
+
+    assert "'=CMD" in csv_text
+    assert "'+SUM(1,2)" in csv_text
+    assert "'-1+1" in csv_text
+    assert "'@SUM(1)" in csv_text
+    assert "normal" in csv_text

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import sqlite3
 from pathlib import Path
 
 import pandas as pd
@@ -10,6 +9,7 @@ import streamlit as st
 
 from app_review_insights.config import load_settings
 from app_review_insights.storage.agent_repository import AgentRepository
+from app_review_insights.storage.sqlite import connect
 
 
 def _db_path() -> Path:
@@ -25,9 +25,7 @@ def _db_path() -> Path:
 
 
 def _conn():
-    c = sqlite3.connect(str(_db_path()))
-    c.row_factory = sqlite3.Row
-    return c
+    return connect(_db_path())
 
 
 def _render_stats():
@@ -98,32 +96,12 @@ def _render_search():
     if not query:
         return
 
-    conn = _conn()
+    app_ids = [a.strip() for a in app_filter.split(",") if a.strip()] if app_filter else None
     try:
-        app_ids = [a.strip() for a in app_filter.split(",") if a.strip()] if app_filter else None
-        # 构造 FTS 查询
-        fts_query = " OR ".join(query.split())
-        if app_ids:
-            placeholders = ",".join("?" for _ in app_ids)
-            rows = conn.execute(
-                "SELECT c.review_id, c.app_id, c.content, c.platform, c.region, c.source "
-                "FROM corpus c JOIN corpus_fts f ON c.review_id = f.review_id "
-                f"WHERE corpus_fts MATCH ? AND c.app_id IN ({placeholders}) "
-                "ORDER BY rank LIMIT ?",
-                [fts_query, *app_ids, limit],
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                "SELECT c.review_id, c.app_id, c.content, c.platform, c.region, c.source "
-                "FROM corpus c JOIN corpus_fts f ON c.review_id = f.review_id "
-                "WHERE corpus_fts MATCH ? ORDER BY rank LIMIT ?",
-                [fts_query, limit],
-            ).fetchall()
+        rows = AgentRepository(_db_path()).search_corpus(query, app_ids=app_ids, limit=limit)
     except Exception as e:
         st.error(f"搜索失败：{e}")
         return
-    finally:
-        conn.close()
 
     if not rows:
         st.info("未找到匹配评论")
@@ -134,7 +112,7 @@ def _render_search():
         with st.container(border=True):
             rid = r["review_id"]
             aid = r["app_id"]
-            st.markdown(f"**`{rid}`** · app=`{aid}` · {r['platform']} · {r['region']}")
+            st.markdown(f"**`{rid}`** · app=`{aid}` · {r['platform']} · {r['storefront']}")
             st.caption(r["content"][:300])
 
 
@@ -153,42 +131,29 @@ def _render_delete():
         st.info("语料库为空")
         return
 
-    app_options = [f"{a['app_id']} ({a['cnt']} 条)" for a in apps]
-    selected = st.selectbox("选择要清除的 App", app_options, key="corpus-delete-app")
+    counts = {a["app_id"]: a["cnt"] for a in apps}
+    selected = st.selectbox(
+        "选择要清除的 App",
+        list(counts),
+        format_func=lambda aid: f"{aid} ({counts[aid]} 条)",
+        key="corpus-delete-app",
+    )
 
     if st.button("清除所选 App 的语料", type="primary", key="corpus-delete-btn"):
-        app_id = selected.split(" ")[0]
-        conn = _conn()
         try:
-            # 先删 embeddings（如有）
-            conn.execute(
-                "DELETE FROM embeddings WHERE review_id IN "
-                "(SELECT review_id FROM corpus WHERE app_id = ?)",
-                [app_id],
-            )
-            # 删 FTS
-            conn.execute(
-                "DELETE FROM corpus_fts WHERE review_id IN "
-                "(SELECT review_id FROM corpus WHERE app_id = ?)",
-                [app_id],
-            )
-            # 删 corpus
-            conn.execute("DELETE FROM corpus WHERE app_id = ?", [app_id])
-            conn.commit()
-            st.success(f"已清除 app_id={app_id} 的语料")
+            AgentRepository(_db_path()).delete_app(selected)
+            st.success(f"已清除 app_id={selected} 的语料")
             st.rerun()
         except Exception as e:
             st.error(f"清除失败：{e}")
-        finally:
-            conn.close()
 
     if st.button("清空全部语料", key="corpus-delete-all"):
         conn = _conn()
         try:
-            conn.execute("DELETE FROM embeddings")
-            conn.execute("DELETE FROM corpus_fts")
-            conn.execute("DELETE FROM corpus")
-            conn.commit()
+            with conn:
+                conn.execute("DELETE FROM embeddings")
+                conn.execute("DELETE FROM corpus_fts")
+                conn.execute("DELETE FROM corpus")
             st.success("语料库已清空")
             st.rerun()
         except Exception as e:

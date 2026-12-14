@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -8,7 +9,7 @@ from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=".env",
-        env_file_encoding="utf-8",
+        env_file_encoding="utf-8-sig",
         extra="ignore",
         populate_by_name=True,
     )
@@ -64,6 +65,8 @@ class Settings(BaseSettings):
     api_token: str = Field(default="", alias="API_TOKEN")
     #: 队列积压上限：超过就对新提交返回 429，而不是让它们排到天荒地老。
     api_max_queue_depth: int = Field(default=20, ge=1, alias="API_MAX_QUEUE_DEPTH")
+    ari_api_host: str = Field(default="127.0.0.1", alias="ARI_API_HOST")
+    ari_api_port: int = Field(default=8000, alias="ARI_API_PORT")
     #: 队列轮询间隔（秒）。空队列时执行者每这么久看一眼；调大会让"提交之后被接手"变慢。
     run_queue_poll_seconds: float = Field(default=2.0, alias="RUN_QUEUE_POLL_SECONDS")
     # 日志：LOG_FORMAT=json 时输出 JSON Lines（带 run_id 关联 ID），便于采集器索引
@@ -83,6 +86,7 @@ class Settings(BaseSettings):
     # 两个进程各绑各的端口，互不冲突（容器里各是一份）。
     web_health_host: str = Field(default="0.0.0.0", alias="WEB_HEALTH_HOST")
     web_health_port: int = Field(default=9101, alias="WEB_HEALTH_PORT")
+    otel_exporter_otlp_endpoint: str = Field(default="", alias="OTEL_EXPORTER_OTLP_ENDPOINT")
     agent_max_review_rounds: int = Field(default=2, alias="AGENT_MAX_REVIEW_ROUNDS")
     approval_required: bool = Field(default=False, alias="APPROVAL_REQUIRED")
     embedding_enabled: bool = Field(default=False, alias="EMBEDDING_ENABLED")
@@ -148,14 +152,21 @@ _UTF8_BOM = b"\xef\xbb\xbf"
 def _strip_env_bom() -> None:
     """Windows Notepad saves UTF-8 with a BOM, which breaks dotenv parsing.
 
-    Silently strip the BOM from .env before loading so the first key
-    (DEEPSEEK_API_KEY) is parsed correctly.
+    Silently strip the BOM from .env atomically before loading so the first key
+    (DEEPSEEK_API_KEY) is parsed correctly; tolerate read-only mounts via utf-8-sig.
     """
     if not _ENV_FILE.exists():
         return
     raw = _ENV_FILE.read_bytes()
-    if raw.startswith(_UTF8_BOM):
-        _ENV_FILE.write_bytes(raw[len(_UTF8_BOM) :])
+    if not raw.startswith(_UTF8_BOM):
+        return
+    stripped = raw[len(_UTF8_BOM) :]
+    tmp_file = _ENV_FILE.with_name(f"{_ENV_FILE.name}.{os.getpid()}.tmp")
+    try:
+        tmp_file.write_bytes(stripped)
+        os.replace(tmp_file, _ENV_FILE)
+    except OSError:
+        tmp_file.unlink(missing_ok=True)
 
 
 def load_settings() -> Settings:

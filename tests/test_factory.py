@@ -257,3 +257,39 @@ def test_recording_requires_input_fingerprint(tmp_path, monkeypatch):
     monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test")
     with pytest.raises(InputDataError, match="输入指纹"):
         build_pipeline_services(load_settings())
+
+
+def test_build_agent_stack_disables_live_provider_in_replay_mode(tmp_path, monkeypatch):
+    recording = tmp_path / "rec.json"
+    _empty_recording(recording)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("DATABASE_PATH", str(tmp_path / "runs.sqlite3"))
+    monkeypatch.setenv("AGENT_DB_PATH", str(tmp_path / "agent.sqlite3"))
+    monkeypatch.setenv("DEMO_MODE", "replay")
+    monkeypatch.setenv("DEMO_REPLAY_PATH", str(recording))
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-real-but-replay")
+
+    stack = build_agent_stack()
+
+    assert stack.planner.provider is None
+    assert stack.reviewer.provider is None
+    assert stack.rag.provider is None
+
+
+def test_build_agent_stack_wraps_caching_and_degrades_broken_embeddings(tmp_path, monkeypatch):
+    from app_review_insights.llm.cache import CachingProvider
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("DATABASE_PATH", str(tmp_path / "runs.sqlite3"))
+    monkeypatch.setenv("AGENT_DB_PATH", str(tmp_path / "agent.sqlite3"))
+    monkeypatch.setenv("DEMO_MODE", "live")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-live-test")
+    monkeypatch.setenv("MODEL_CACHE_ENABLED", "true")
+    monkeypatch.setenv("EMBEDDING_ENABLED", "true")
+    monkeypatch.setenv("EMBEDDING_LOCAL_MODEL_PATH", str(tmp_path / "nonexistent-model"))
+
+    stack = build_agent_stack()
+
+    assert isinstance(stack.planner.provider, CachingProvider)
+    assert stack.embedding_store is None
+    assert stack.retriever.embedding_store is None

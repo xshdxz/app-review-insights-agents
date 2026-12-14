@@ -627,3 +627,87 @@ def test_full_imported_pipeline_completes_with_traceability(tmp_path):
     source_ids = {review.review_id for review in reviews}
     assert set(test_payload["test_cases"][0]["source_review_ids"]).issubset(source_ids)
     assert repo.get_output(run.run_id, Stage.VALIDATE_TRACEABILITY)["valid"] is True
+
+
+def test_start_leases_immediately_so_queue_executor_cannot_steal_it(tmp_path):
+    repo = RunRepository(tmp_path / "runs.sqlite3")
+    stolen = []
+
+    def analyze(reviews, goal):
+        stolen.append(repo.claim_next_run(owner="other-worker:999:abcd", timeout_seconds=300.0))
+        return BatchAnalysisResult(findings=[], batch_limitations=[])
+
+    run = AnalysisOrchestrator(make_services(repo, analyze)).start(
+        AnalysisRequest(source_type=SourceType.JSON, analysis_goal="查找产品问题"),
+        imported_reviews=make_reviews(1),
+    )
+
+    assert run.status == RunStatus.COMPLETED
+    assert stolen == [None]
+
+
+def test_queued_run_with_invalid_app_url_fails_cleanly(tmp_path):
+    from app_review_insights.collectors import AppStoreCollector
+
+    repo = RunRepository(tmp_path / "runs.sqlite3")
+    services = make_services(repo, FailOnceOnSecondBatch())
+    services.collector = AppStoreCollector()
+    orchestrator = AnalysisOrchestrator(services)
+
+    queued = orchestrator.enqueue(
+        AnalysisRequest(
+            source_type=SourceType.ONLINE,
+            analysis_goal="查找产品问题",
+            app_url="https://example.com/not-apple",
+        )
+    )
+    executed = orchestrator.execute(queued.run_id)
+
+    assert executed.status == RunStatus.FAILED
+    assert "App Store" in (executed.last_error or "")
+
+
+def test_unexpected_exception_marks_run_failed_instead_of_deadlocking_running(tmp_path):
+    import pytest
+
+    repo = RunRepository(tmp_path / "runs.sqlite3")
+    analyzer = FailOnceOnSecondBatch()
+    analyzer.failed = True
+
+    def exploding_validator(drafts, reviews):
+        raise RuntimeError("boom inside validator")
+
+    services = make_services(repo, analyzer)
+    services.finding_validator = exploding_validator
+    orchestrator = AnalysisOrchestrator(services)
+    request = AnalysisRequest(
+        source_type=SourceType.ONLINE,
+        analysis_goal="查找产品问题",
+        app_url="https://apps.apple.com/us/app/x/id1",
+    )
+    services.collector = type("C", (), {"collect": lambda self, url, limit: make_reviews(1)})()
+
+    with pytest.raises(RuntimeError, match="boom inside validator"):
+        orchestrator.start(request)
+
+    runs = repo.list_runs()
+    assert len(runs) == 1
+    assert runs[0].status == RunStatus.FAILED
+    assert repo.find_active_run("https://apps.apple.com/us/app/x/id1") is None
+
+
+def test_safe_error_keeps_status_codes_when_short_reviews_present():
+    short_review = Review(
+        review_id="short-1",
+        app_id="app",
+        content_original="1",
+        rating=1,
+        published_at=datetime.now(UTC),
+        source="fixture",
+    )
+    err = RuntimeError("HTTP 401 Authorization: Bearer my-secret-token https://u:p@host/api")
+    sanitized = AnalysisOrchestrator._safe_error(err, [short_review])
+
+    assert "401" in sanitized
+    assert "my-secret-token" not in sanitized
+    assert "u:p@" not in sanitized

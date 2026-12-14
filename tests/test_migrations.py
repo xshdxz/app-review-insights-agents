@@ -175,3 +175,22 @@ def test_migration_versions_are_contiguous_starting_at_one():
 def test_latest_version_constants_match_the_lists():
     assert LATEST_RUNS_VERSION == RUNS_MIGRATIONS[-1][0]
     assert LATEST_AGENT_VERSION == AGENT_MIGRATIONS[-1][0]
+
+
+def test_apply_migrations_rolls_back_atomically_on_failure(tmp_path):
+    import sqlite3
+
+    import pytest
+
+    path = tmp_path / "broken.sqlite3"
+    connection = connect(path)
+    try:
+        with pytest.raises(sqlite3.OperationalError):
+            apply_migrations(
+                connection,
+                [(1, "CREATE TABLE partial_t (a TEXT); BAD SQL SYNTAX;")],
+            )
+        assert _user_version(path) == 0
+        assert "partial_t" not in _tables(path)
+    finally:
+        connection.close()

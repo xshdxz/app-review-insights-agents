@@ -11,13 +11,19 @@ import os
 import uvicorn
 
 from app_review_insights.api import create_app
+from app_review_insights.config import load_settings
+from app_review_insights.logging_setup import configure_logging
+from app_review_insights.tracing import configure_tracing
 
 
 def main() -> None:
+    settings = load_settings()
+    configure_logging(level=settings.log_level, fmt=settings.log_format)
+    configure_tracing(endpoint=settings.otel_exporter_otlp_endpoint)
     uvicorn.run(
-        create_app(),
-        host=os.environ.get("ARI_API_HOST", "127.0.0.1"),
-        port=int(os.environ.get("ARI_API_PORT", "8000")),
+        create_app(settings=settings),
+        host=os.environ.get("ARI_API_HOST", settings.ari_api_host),
+        port=int(os.environ.get("ARI_API_PORT", str(settings.ari_api_port))),
         log_level=os.environ.get("ARI_API_LOG_LEVEL", "info"),
     )
 

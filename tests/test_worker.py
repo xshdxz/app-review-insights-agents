@@ -5,6 +5,8 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from app_review_insights.models import AgentRun, AgentRunStatus, MonitorReport
 
 # ── helpers ──────────────────────────────────────────────────────────────────
@@ -110,7 +112,9 @@ def test_run_job_skips_webhook_when_waiting_approval():
 def test_run_job_skips_report_when_failed():
     from app_review_insights.monitor.worker import make_run_job_fn
 
-    agent_run = _make_agent_run(AgentRunStatus.FAILED)
+    agent_run = _make_agent_run(AgentRunStatus.FAILED, run_id="ar-fail").model_copy(
+        update={"error": "采集失败"}
+    )
 
     stack = MagicMock()
     stack.orchestrator.run.return_value = agent_run
@@ -118,11 +122,45 @@ def test_run_job_skips_report_when_failed():
 
     with patch("app_review_insights.monitor.worker.build_report") as mock_build:
         fn = make_run_job_fn(stack, settings)
-        fn("分析订阅转化", "https://apps.apple.com/us/app/x/id1", require_approval=False)
+        with pytest.raises(RuntimeError, match="采集失败"):
+            fn("分析订阅转化", "https://apps.apple.com/us/app/x/id1", require_approval=False)
 
-    # failed 状态不构建报告
+    # failed 状态不构建报告且向上抛异常，触发调度器告警
     mock_build.assert_not_called()
     stack.agent_repository.save_agent_run.assert_not_called()
+
+
+def test_run_job_forwards_optional_review_limit():
+    from app_review_insights.monitor.worker import make_run_job_fn, track_job_outcome
+
+    agent_run = _make_agent_run(AgentRunStatus.COMPLETED)
+    report = _make_report()
+    stack = MagicMock()
+    stack.orchestrator.run.return_value = agent_run
+    settings = MagicMock()
+    settings.database_path = "/tmp/fake.db"
+    state = MagicMock()
+
+    with (
+        patch("app_review_insights.monitor.worker.build_report", return_value=report),
+        patch("app_review_insights.monitor.worker.WebhookSender"),
+        patch("app_review_insights.monitor.worker.RunRepository"),
+    ):
+        wrapped = track_job_outcome(make_run_job_fn(stack, settings), state)
+        wrapped(
+            "分析订阅转化",
+            "https://apps.apple.com/us/app/x/id1",
+            require_approval=False,
+            review_limit=450,
+        )
+
+    stack.orchestrator.run.assert_called_once_with(
+        "分析订阅转化",
+        "https://apps.apple.com/us/app/x/id1",
+        require_approval=False,
+        review_limit=450,
+    )
+    state.record_job.assert_called_once_with(success=True)
 
 
 def test_run_job_saves_delivered_to_on_webhook_success():

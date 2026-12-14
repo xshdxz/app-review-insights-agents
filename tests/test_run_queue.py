@@ -500,3 +500,36 @@ def test_executor_loop_reports_a_heartbeat(tmp_path):
     finally:
         stop_event.set()
         thread.join(timeout=10)
+
+
+def test_executor_heartbeat_keeps_ticking_while_job_is_running(tmp_path):
+    """运行耗时期间守护心跳线程仍需持续上报，防止界面误判执行者离线。"""
+    repo = RunRepository(tmp_path / "runs.sqlite3")
+    orchestrator = AnalysisOrchestrator(make_services(repo, CountingAnalyzer()))
+    orchestrator.enqueue(make_request())
+    entered = threading.Event()
+    release = threading.Event()
+
+    def _slow_factory(_run):
+        entered.set()
+        release.wait(timeout=5)
+        return make_services(repo, CountingAnalyzer())
+
+    stop_event = threading.Event()
+    thread = start_queue_executor(
+        repo,
+        _slow_factory,
+        HealthState(),
+        stop_event,
+        poll_seconds=0.05,
+        lease_timeout_seconds=300.0,
+        heartbeat_seconds=0.2,
+    )
+    try:
+        assert entered.wait(timeout=5)
+        # 在运行阻塞期间，等候超过间隔以确认后台心跳线仍在写入
+        assert _wait_for(lambda: repo.executor_seen_within(0.5), timeout=3)
+    finally:
+        release.set()
+        stop_event.set()
+        thread.join(timeout=10)

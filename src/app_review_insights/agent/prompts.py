@@ -10,9 +10,15 @@ PLANNER_SYSTEM_PROMPT = (
 )
 
 
-def render_planner_user_prompt(goal: str, app_url: str, tool_schemas: dict) -> str:
+def render_planner_user_prompt(
+    goal: str,
+    app_url: str,
+    tool_schemas: dict,
+    review_limit: int = 200,
+) -> str:
     return (
         f"分析目标：{goal}\n"
         f"App 链接：{app_url}\n"
+        f"建议抓取评论上限：{review_limit}\n"
         f"可用工具：{json.dumps(tool_schemas, ensure_ascii=False)}\n"
     )

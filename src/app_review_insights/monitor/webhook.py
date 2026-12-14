@@ -12,7 +12,27 @@ import httpx
 
 class WebhookSender:
     def __init__(self, client: httpx.Client | None = None, timeout_seconds: float = 15):
-        self.client = client or httpx.Client(timeout=timeout_seconds)
+        self._client = client
+        self._owns_client = client is None
+        self._timeout_seconds = timeout_seconds
+
+    @property
+    def client(self) -> httpx.Client:
+        if self._client is None:
+            self._client = httpx.Client(timeout=self._timeout_seconds)
+            self._owns_client = True
+        return self._client
+
+    def close(self) -> None:
+        if self._client is not None and self._owns_client:
+            self._client.close()
+            self._client = None
+
+    def __enter__(self) -> WebhookSender:
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        self.close()
 
     # ---- 各渠道 payload 格式 ----
     @staticmethod
@@ -90,7 +110,10 @@ class WebhookSender:
         """按 report_id 推送报告摘要；返回实际送达的 URL 列表。"""
         if not settings.webhook_urls or not settings.webhook_type:
             return []
-        report = agent_repository.get_report(report_id)
+        try:
+            report = agent_repository.get_report(report_id)
+        except KeyError:
+            return []
         text = report.summary
         delivered = []
         for url in settings.webhook_urls:

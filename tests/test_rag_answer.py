@@ -280,3 +280,18 @@ def test_answerer_rewrite_rescues_zero_result_question(retriever):
     answer = answerer.answer("完全没有出现过的问句zzz", ["app-a"])
     assert answer.evidence_sufficient
     assert answer.citations[0].review_id == "v1"
+
+
+def test_answer_preserves_insufficient_flag_even_with_partial_citations(retriever):
+    provider = _FakeProvider(
+        answer={
+            "answer": "仅有部分评论提及价格。",
+            "citations": [{"review_id": "v1", "quote": "订阅太贵了"}],
+            "evidence_sufficient": False,
+            "limitation": "缺少企业版定价反馈",
+        }
+    )
+    answer = RagAnswerer(provider, retriever).answer("订阅", ["app-a"])
+    assert len(answer.citations) == 1
+    assert answer.evidence_sufficient is False
+    assert answer.limitation == "缺少企业版定价反馈"

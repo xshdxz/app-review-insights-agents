@@ -6,14 +6,26 @@ import time
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any, TypeVar
 
-from openai import OpenAI
+from openai import (
+    AuthenticationError,
+    BadRequestError,
+    NotFoundError,
+    OpenAI,
+    PermissionDeniedError,
+)
 from pydantic import BaseModel, ValidationError
 
 from app_review_insights import tracing
-from app_review_insights.errors import RecoverableModelError
+from app_review_insights.errors import RecoverableModelError, sanitize_error
 from app_review_insights.llm.usage import ModelUsage, build_usage
 
 logger = logging.getLogger("ari-llm")
+_NON_RETRYABLE_ERRORS = (
+    AuthenticationError,
+    PermissionDeniedError,
+    BadRequestError,
+    NotFoundError,
+)
 
 if TYPE_CHECKING:
     from app_review_insights.config import Settings
@@ -34,6 +46,7 @@ class DeepSeekProvider:
         temperature: float = 0.1,
         usage_recorder: Callable[[ModelUsage], None] | None = None,
         budget_check: Callable[[], None] | None = None,
+        api_key: str = "",
     ):
         if max_retries < 0:
             raise ValueError("max_retries must be non-negative")
@@ -52,6 +65,7 @@ class DeepSeekProvider:
         self.temperature = temperature
         self.usage_recorder = usage_recorder
         self.budget_check = budget_check
+        self._api_key = api_key
 
     def _report_usage(self, response: Any, started_at: float) -> None:
         """把本次调用的用量交给 recorder。
@@ -95,6 +109,7 @@ class DeepSeekProvider:
             max_tokens=settings.model_max_tokens,
             usage_recorder=usage_recorder,
             budget_check=budget_check,
+            api_key=settings.effective_model_api_key,
         )
 
     def generate(self, system_prompt: str, user_prompt: str, schema: type[T]) -> T:
@@ -142,7 +157,7 @@ class DeepSeekProvider:
                 if attempt < self.max_retries:
                     messages = [
                         *messages,
-                        {"role": "assistant", "content": content},
+                        {"role": "assistant", "content": content[:1000]},
                         {
                             "role": "user",
                             "content": (
@@ -152,6 +167,9 @@ class DeepSeekProvider:
                             ),
                         },
                     ]
+            except _NON_RETRYABLE_ERRORS as exc:
+                last_error = exc
+                break
             except Exception as exc:
                 last_error = exc
 
@@ -160,4 +178,9 @@ class DeepSeekProvider:
                 if self.retry_delays[delay_index] > 0:
                     time.sleep(self.retry_delays[delay_index])
 
-        raise RecoverableModelError(f"模型调用失败，可从检查点继续：{last_error}") from last_error
+        safe_error = (
+            sanitize_error(last_error, secret=self._api_key)
+            if last_error is not None
+            else "未知错误"
+        )
+        raise RecoverableModelError(f"模型调用失败，可从检查点继续：{safe_error}") from last_error

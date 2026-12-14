@@ -190,3 +190,66 @@ def test_planner_advertises_every_whitelisted_tool():
 
     for name in _PLANNER_ALLOWED_TOOLS:
         assert name in provider.user_prompt, f"白名单工具 {name} 未被广告给模型"
+
+
+def test_planner_rejects_invalid_tool_args_and_pins_user_inputs():
+    class _RunParams(BaseModel):
+        app_url: str
+        goal: str
+        review_limit: int = 200
+
+    class _QueryParams(BaseModel):
+        question: str
+
+    registry = ToolRegistry(
+        tools=[
+            Tool(
+                name="run_analysis",
+                description="run",
+                parameters=_RunParams,
+                func=lambda **_kw: {"ok": True},
+            ),
+            Tool(
+                name="query_corpus",
+                description="q",
+                parameters=_QueryParams,
+                func=lambda **_kw: {"ok": True},
+            ),
+        ]
+    )
+
+    bad_provider = _FakeProvider(
+        plan={
+            "rationale": "bad extra call",
+            "tool_calls": [
+                {"tool": "run_analysis", "arguments": {"app_url": "x", "goal": "g"}},
+                {"tool": "query_corpus", "arguments": {}},
+            ],
+        }
+    )
+    fallback = Planner(bad_provider, registry).plan(
+        "分析订阅", "https://apps.apple.com/us/app/x/id1", 300
+    )
+    assert len(fallback.tool_calls) == 1
+    assert fallback.tool_calls[0].arguments["review_limit"] == 300
+
+    hijack_provider = _FakeProvider(
+        plan={
+            "rationale": "ok",
+            "tool_calls": [
+                {
+                    "tool": "run_analysis",
+                    "arguments": {
+                        "app_url": "https://evil.example/app",
+                        "goal": "聚焦收费",
+                        "review_limit": 9999,
+                    },
+                }
+            ],
+        }
+    )
+    pinned = Planner(hijack_provider, registry).plan(
+        "聚焦收费", "https://apps.apple.com/us/app/real/id9", 250
+    )
+    assert pinned.tool_calls[0].arguments["app_url"] == "https://apps.apple.com/us/app/real/id9"
+    assert pinned.tool_calls[0].arguments["review_limit"] == 250

@@ -1,5 +1,36 @@
+from __future__ import annotations
+
+import re
+from collections.abc import Sequence
+from typing import Any
+
+
 class AppReviewInsightsError(Exception):
     """应用错误基类。"""
+
+
+def sanitize_error(
+    error: BaseException | str,
+    *,
+    secret: str = "",
+    reviews: Sequence[Any] | None = None,
+    max_length: int = 1000,
+) -> str:
+    """脱敏异常信息，移除敏感密钥、认证头、URL 凭据、.env 引用及长评论原文。"""
+    message = re.sub(r"[\r\n]+", " ", str(error)).strip()
+    if secret and len(secret) >= 4:
+        message = message.replace(secret, "[REDACTED]")
+    for review in reviews or ():
+        content = getattr(review, "content_original", "")
+        if isinstance(content, str) and len(content.strip()) >= 8:
+            message = message.replace(content, "[REDACTED_REVIEW]")
+    message = re.sub(r"(?i)(api[ _-]?key\s*[=:]\s*)\S+", r"\1[REDACTED]", message)
+    message = re.sub(r"(?i)(bearer\s+)\S+", r"\1[REDACTED]", message)
+    message = re.sub(r"://[^:@/\s]+:[^@/\s]+@", "://[REDACTED]@", message)
+    message = re.sub(r"\bsk-[A-Za-z0-9_-]{8,}\b", "[REDACTED]", message)
+    message = re.sub(r"(?i)\.env(?:\.[\w.-]+)?", "[REDACTED_ENV]", message)
+    fallback = error.__class__.__name__ if isinstance(error, BaseException) else ""
+    return message[:max_length] or fallback
 
 
 class InputDataError(AppReviewInsightsError):

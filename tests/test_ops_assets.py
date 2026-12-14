@@ -248,3 +248,16 @@ def test_compose_exposes_observability_as_an_opt_in_profile():
     assert "observability" in compose["services"]["grafana"]["depends_on"] or (
         compose["services"]["grafana"]["depends_on"] == ["prometheus"]
     )
+
+
+def test_scheduler_silence_threshold_matches_daily_cron_and_grafana_timefrom_is_valid():
+    rules = {rule["alert"]: rule for rule in _alert_rules()}
+    silent_expr = rules["AriSchedulerSilent"]["expr"]
+    assert "90000" in silent_expr, f"默认 cron 为每日 1 次，静默门槛需覆盖 24h 以上：{silent_expr}"
+
+    dashboard = json.loads(
+        (OPS / "grafana" / "dashboards" / "ari-overview.json").read_text(encoding="utf-8")
+    )
+    for panel in dashboard["panels"]:
+        time_from = panel.get("timeFrom", "")
+        assert not time_from.startswith("now-"), f"面板 timeFrom 应为相对时长而非 now-*：{panel}"

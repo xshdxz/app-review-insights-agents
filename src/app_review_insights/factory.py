@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import Any
 
@@ -51,12 +52,32 @@ from app_review_insights.storage.agent_repository import AgentRepository
 def build_budget_guard(settings: Settings, repository: RunRepository):
     """按配置构造预算守卫；未配置预算时返回 `None`（不产生额外查询）。"""
     return make_budget_guard(
-        lambda run_id, since: repository.model_usage_summary(run_id=run_id, since=since)[
-            "estimated_cost_usd"
-        ],
+        lambda run_id, since: (
+            0.0
+            if (run_id is None and since is None)
+            else repository.model_usage_summary(run_id=run_id, since=since)["estimated_cost_usd"]
+        ),
         per_run_usd=settings.model_budget_usd_per_run,
         per_day_usd=settings.model_budget_usd_per_day,
     )
+
+
+def _build_live_cached_provider(settings: Settings, repository: RunRepository) -> Any:
+    """构造实时 DeepSeekProvider，并在开启响应缓存时包裹 CachingProvider。"""
+    provider: Any = DeepSeekProvider.from_settings(
+        settings,
+        usage_recorder=repository.record_model_usage,
+        budget_check=build_budget_guard(settings, repository),
+    )
+    if settings.model_cache_enabled:
+        # 缓存贴在最内层：录制层仍然包在外面，所以录制件照旧记录每一次调用
+        # （包括命中缓存返回的那次）——录制件的语义是"这次运行拿到了什么"，
+        # 不是"网络请求发了几次"。
+        provider = CachingProvider(
+            provider,
+            ResponseCache(settings.model_cache_path, ttl_days=settings.model_cache_ttl_days),
+        )
+    return provider
 
 
 def _build_model_provider(
@@ -87,19 +108,7 @@ def _build_model_provider(
             "（密钥在场也会被它一票否决），或改用 DEMO_MODE=auto/replay。"
         )
 
-    provider: Any = DeepSeekProvider.from_settings(
-        settings,
-        usage_recorder=repository.record_model_usage,
-        budget_check=build_budget_guard(settings, repository),
-    )
-    if settings.model_cache_enabled:
-        # 缓存贴在最内层：录制层仍然包在外面，所以录制件照旧记录每一次调用
-        # （包括命中缓存返回的那次）——录制件的语义是"这次运行拿到了什么"，
-        # 不是"网络请求发了几次"。
-        provider = CachingProvider(
-            provider,
-            ResponseCache(settings.model_cache_path, ttl_days=settings.model_cache_ttl_days),
-        )
+    provider = _build_live_cached_provider(settings, repository)
     if settings.model_record_path is not None:
         if not input_fingerprint:
             raise InputDataError(
@@ -148,7 +157,11 @@ def build_pipeline_services(
         requirement_builder=lambda findings, goal, total: build_requirements(
             provider, findings, goal, total
         ),
-        test_case_builder=lambda requirements: generate_test_cases(provider, requirements),
+        test_case_builder=lambda requirements, on_progress=None: (
+            generate_test_cases(provider, requirements, on_progress=on_progress)
+            if on_progress is not None
+            else generate_test_cases(provider, requirements)
+        ),
         # provider 是回放层就意味着这次跑出来的结果不是实时结果，运行记录要照实标注
         replay_run=isinstance(provider, ReplayProvider),
         **common,
@@ -185,29 +198,30 @@ def build_agent_stack(
     agent_repository = AgentRepository(settings.agent_db_path)
 
     provider = None
-    if not use_fake_provider and settings.model_available:
-        # Agent 侧（Planner/Reviewer/RAG）的模型调用同样计入账目，
-        # 否则成本会漏掉一整条链路。
-        agent_run_repository = RunRepository(settings.database_path)
-        provider = DeepSeekProvider.from_settings(
-            settings,
-            usage_recorder=agent_run_repository.record_model_usage,
-            budget_check=build_budget_guard(settings, agent_run_repository),
-        )
+    if not use_fake_provider and not settings.demo_replay_active and settings.model_available:
+        # Agent 侧（Planner/Reviewer/RAG）的模型调用同样计入账目并走缓存；
+        # replay 模式下禁止触网，降级为离线确定性路径。
+        provider = _build_live_cached_provider(settings, pipeline_services.repository)
 
-    # RAG 装配：语料索引/检索/问答；embedding 未配置时退化为纯 FTS5 检索
+    # RAG 装配：语料索引/检索/问答；embedding 未配置或初始化失败时退化为纯 FTS5 检索
     # 优先本地模型（无需 API Key），其次 API，最后降级为纯 FTS5
     embedding_store = None
-    if settings.embedding_enabled and settings.embedding_local_model_path:
-        from app_review_insights.rag.embeddings import LocalEmbeddingStore
+    try:
+        if settings.embedding_enabled and settings.embedding_local_model_path:
+            from app_review_insights.rag.embeddings import LocalEmbeddingStore
 
-        embedding_store = LocalEmbeddingStore(settings.embedding_local_model_path)
-    elif settings.embedding_enabled and settings.embedding_api_key:
-        embedding_store = EmbeddingStore(
-            api_key=settings.embedding_api_key,
-            model=settings.embedding_model,
-            base_url=settings.embedding_base_url,
+            embedding_store = LocalEmbeddingStore(settings.embedding_local_model_path)
+        elif settings.embedding_enabled and settings.embedding_api_key:
+            embedding_store = EmbeddingStore(
+                api_key=settings.embedding_api_key,
+                model=settings.embedding_model,
+                base_url=settings.embedding_base_url,
+            )
+    except Exception as exc:  # noqa: BLE001 - 向量模型加载失败退化为纯 FTS5
+        logging.getLogger("ari-factory").warning(
+            "向量检索初始化失败，已降级为纯 FTS5 检索：%s", exc
         )
+        embedding_store = None
     indexer = CorpusIndexer(agent_repository)
     retriever = CorpusRetriever(agent_repository, embedding_store=embedding_store)
     rewriter = QueryRewriter(provider)
@@ -279,6 +293,8 @@ def index_run_cleaned(
             )
             for review, vector in zip(reviews, vectors, strict=False):
                 stack.agent_repository.upsert_embedding(review.review_id, vector)
-        except Exception:  # noqa: BLE001 - 向量生成失败不影响 FTS 语料
-            pass
+        except Exception as exc:  # noqa: BLE001 - 向量生成失败不影响 FTS 语料
+            logging.getLogger("ari-factory").warning(
+                "语料向量生成失败，已保留 FTS 索引（run_id=%s）：%s", run_id, exc
+            )
     return count

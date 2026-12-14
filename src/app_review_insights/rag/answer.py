@@ -5,7 +5,7 @@ from __future__ import annotations
 import unicodedata
 from typing import Any
 
-from app_review_insights.rag.retrieval import CorpusRetriever, RetrievedChunk
+from app_review_insights.rag.retrieval import CorpusRetriever, RetrievedChunk, round_robin_merge
 from app_review_insights.rag.rewriter import QueryRewriter
 from app_review_insights.rag.schemas import Citation, RagAnswer
 
@@ -67,7 +67,7 @@ def gather_evidence(
     """
     hits = retriever.search_many(question, app_ids, top_k=top_k)
     if hits or rewriter is None:
-        return sorted(hits, key=lambda chunk: chunk.score, reverse=True)[:top_k]
+        return hits[:top_k]
     variants = [item.strip() for item in rewriter.rewrite(question) if item.strip()]
     # 去重保序，并剔掉与原始问题重复的那条（它刚刚检索过且零结果）
     rounds = [
@@ -75,18 +75,7 @@ def gather_evidence(
         for variant in dict.fromkeys(variants)
         if variant != question
     ]
-    merged: list[RetrievedChunk] = []
-    seen: set[str] = set()
-    for rank in range(top_k):
-        for round_hits in rounds:
-            if rank >= len(round_hits):
-                continue
-            chunk = round_hits[rank]
-            if chunk.review_id in seen:
-                continue
-            seen.add(chunk.review_id)
-            merged.append(chunk)
-    return merged[:top_k]
+    return round_robin_merge(rounds, top_k)
 
 
 class RagAnswerer:
@@ -151,8 +140,8 @@ class RagAnswerer:
             return RagAnswer(
                 answer=raw.answer,
                 citations=citations,
-                evidence_sufficient=True,
-                limitation="",
+                evidence_sufficient=raw.evidence_sufficient,
+                limitation=raw.limitation,
             )
         if raw.citations:
             # 模型给了引用但全部未通过校验

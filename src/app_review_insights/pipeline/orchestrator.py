@@ -1,6 +1,5 @@
 import inspect
 import logging
-import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -14,9 +13,11 @@ from app_review_insights.cleaning import CleaningResult, clean_reviews
 from app_review_insights.errors import (
     CollectionError,
     ConcurrentRunError,
+    InputDataError,
     RecoverableModelError,
     RunCancelled,
     RunDeadlineExceeded,
+    sanitize_error,
 )
 from app_review_insights.llm.prompts import prompt_fingerprint, prompt_version
 from app_review_insights.llm.recording import RECORDING_MODE
@@ -102,22 +103,17 @@ class AnalysisOrchestrator:
         #: 当前阶段的追踪 span（未启用追踪时为 None）。与耗时同生共死。
         self._stage_span: Any = None
 
-    def enqueue(
+    def _create_run(
         self,
         request: AnalysisRequest,
+        *,
         imported_reviews: list[Review] | None = None,
         allow_concurrent: bool = False,
+        lease_owner: str | None = None,
+        heartbeat_at: datetime | None = None,
     ) -> RunRecord:
-        """提交一次分析：只落一条**排队中**的运行记录，不执行任何阶段。
-
-        与 `start()` 的唯一区别是不做最后那步执行。拆开的意义是"谁提交"与"谁执行"
-        从此可以是两个进程——浏览器标签页关掉不该让一次运行死掉。排队中的运行
-        **不带租约**：没有执行者，才可能被任意执行者认领（见 storage/lease.py）。
-
-        给了 `imported_reviews` 就同时落盘：执行者可能是另一个进程，也可能几小时后
-        才接手，"评论还在调用者的内存里"这种假设在队列里不成立。
-        """
-        now = datetime.now(UTC)
+        """原子地校验并发互斥并创建运行记录。"""
+        now = heartbeat_at or datetime.now(UTC)
         run = RunRecord(
             run_id=str(uuid4()),
             request=request,
@@ -127,10 +123,8 @@ class AnalysisOrchestrator:
             # 无论何时被读取，都能自证是不是回放（含换配置后重新打开旧运行的场景）。
             mode=RECORDING_MODE if self.services.replay_run else LIVE_RUN_MODE,
             is_live=not self.services.replay_run,
-            # 排队中不属于任何执行者：带租约会被 is_held 判成"仍有人在写"，
-            # 于是谁也认领不了。执行者接手时才会写上自己的身份。
-            lease_owner=None,
-            heartbeat_at=None,
+            lease_owner=lease_owner,
+            heartbeat_at=heartbeat_at,
             prompt_version=prompt_version(),
             prompt_fingerprint=prompt_fingerprint(),
             created_at=now,
@@ -163,6 +157,29 @@ class AnalysisOrchestrator:
             self.repository.save_inputs(run.run_id, self._dump_models(imported_reviews))
         self._add_event(run, "Analysis run created")
         return run
+
+    def enqueue(
+        self,
+        request: AnalysisRequest,
+        imported_reviews: list[Review] | None = None,
+        allow_concurrent: bool = False,
+    ) -> RunRecord:
+        """提交一次分析：只落一条**排队中**的运行记录，不执行任何阶段。
+
+        与 `start()` 的唯一区别是不做最后那步执行。拆开的意义是"谁提交"与"谁执行"
+        从此可以是两个进程——浏览器标签页关掉不该让一次运行死掉。排队中的运行
+        **不带租约**：没有执行者，才可能被任意执行者认领（见 storage/lease.py）。
+
+        给了 `imported_reviews` 就同时落盘：执行者可能是另一个进程，也可能几小时后
+        才接手，"评论还在调用者的内存里"这种假设在队列里不成立。
+        """
+        return self._create_run(
+            request,
+            imported_reviews=imported_reviews,
+            allow_concurrent=allow_concurrent,
+            lease_owner=None,
+            heartbeat_at=None,
+        )
 
     def execute(
         self,
@@ -222,9 +239,20 @@ class AnalysisOrchestrator:
         imported_reviews: list[Review] | None = None,
         allow_concurrent: bool = False,
     ) -> RunRecord:
-        """提交并**立刻在本进程执行**（本机工作台与云端演示走的仍是这条路）。"""
-        run = self.enqueue(request, allow_concurrent=allow_concurrent)
-        return self.execute(run.run_id, imported_reviews=imported_reviews)
+        """提交并**立刻在本进程执行**（本机工作台与云端演示走的仍是这条路）。
+
+        创建时即写入本进程租约，防止在创建与执行之间被同主机 worker 的队列执行者抢走。
+        """
+        now = datetime.now(UTC)
+        run = self._create_run(
+            request,
+            imported_reviews=imported_reviews,
+            allow_concurrent=allow_concurrent,
+            lease_owner=self.owner,
+            heartbeat_at=now,
+        )
+        run = self._update_run(run, status=RunStatus.RUNNING, last_error=None)
+        return self._run_in_context(run, imported_reviews=imported_reviews)
 
     def resume(
         self,
@@ -329,7 +357,33 @@ class AnalysisOrchestrator:
                 error=str(exc),
                 message="Run exceeded the configured max duration",
             )
+        except Exception as exc:
+            # 未预期异常：把运行从 RUNNING 落盘为 FAILED，避免活着的进程 PID 永久锁住 App
+            try:
+                current = self.repository.get_run(run.run_id)
+                self._stop(
+                    current,
+                    status=RunStatus.FAILED,
+                    error=self._safe_error(exc, imported_reviews),
+                    message="Unexpected execution failure",
+                )
+            except Exception:
+                logger.warning("异常收尾失败 run_id=%s", run.run_id, exc_info=True)
+            raise
+        except BaseException:
+            # 非 Exception 中断（如 Streamlit StopException / KeyboardInterrupt）：释放租约
+            try:
+                current = self.repository.get_run(run.run_id)
+                if current.status is RunStatus.RUNNING:
+                    self._update_run(current, lease_owner=None, heartbeat_at=None)
+            except Exception:
+                logger.warning("中断后释放租约失败 run_id=%s", run.run_id, exc_info=True)
+            raise
         finally:
+            if self._stage_span is not None:
+                tracing.end_span(self._stage_span)
+                self._stage_span = None
+            self._stage_timing = None
             self._deadline = None
             current_stage.reset(stage_token)
             current_run_id.reset(run_token)
@@ -344,7 +398,7 @@ class AnalysisOrchestrator:
             run = self._begin_stage(run, Stage.COLLECT)
             try:
                 reviews = self._collect_reviews(run.request, imported_reviews)
-            except CollectionError as exc:
+            except (CollectionError, InputDataError) as exc:
                 return self._stop(
                     run,
                     status=RunStatus.FAILED,
@@ -515,8 +569,16 @@ class AnalysisOrchestrator:
         tests_output = self.repository.get_output(run.run_id, Stage.GENERATE_TESTS)
         if tests_output is None:
             run = self._begin_stage(run, Stage.GENERATE_TESTS)
+
+            def _refresh_heartbeat() -> None:
+                nonlocal run
+                run = self._update_run(run)
+
             try:
-                test_cases = self._build_test_cases(requirements)
+                test_cases = self._build_test_cases(
+                    requirements,
+                    on_progress=_refresh_heartbeat,
+                )
             except RecoverableModelError as exc:
                 return self._wait(run, exc, cleaned_reviews)
             self.repository.save_output(
@@ -815,13 +877,19 @@ class AnalysisOrchestrator:
     def _build_test_cases(
         self,
         requirements: list[Requirement],
+        on_progress: Callable[[], None] | None = None,
     ) -> list[TestCase]:
         if self.services.test_case_builder is None:
             return []
-        return [
-            TestCase.model_validate(test_case)
-            for test_case in self.services.test_case_builder(requirements)
-        ]
+        parameters = inspect.signature(self.services.test_case_builder).parameters
+        if on_progress is not None and (
+            "on_progress" in parameters
+            or any(param.kind == inspect.Parameter.VAR_KEYWORD for param in parameters.values())
+        ):
+            raw_cases = self.services.test_case_builder(requirements, on_progress=on_progress)
+        else:
+            raw_cases = self.services.test_case_builder(requirements)
+        return [TestCase.model_validate(test_case) for test_case in raw_cases]
 
     def _validate_traceability(
         self,
@@ -1014,15 +1082,4 @@ class AnalysisOrchestrator:
 
     @staticmethod
     def _safe_error(error: Exception, reviews: list[Review] | None = None) -> str:
-        message = re.sub(r"[\r\n]+", " ", str(error)).strip()
-        for review in reviews or []:
-            if review.content_original:
-                message = message.replace(review.content_original, "[REDACTED_REVIEW]")
-        message = re.sub(
-            r"(?i)(api[ _-]?key\s*[=:]\s*)\S+",
-            r"\1[REDACTED]",
-            message,
-        )
-        message = re.sub(r"\bsk-[A-Za-z0-9_-]{8,}\b", "[REDACTED]", message)
-        message = re.sub(r"(?i)\.env(?:\.[\w.-]+)?", "[REDACTED_ENV]", message)
-        return message[:1000] or error.__class__.__name__
+        return sanitize_error(error, reviews=reviews)

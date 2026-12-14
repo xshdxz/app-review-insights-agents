@@ -13,7 +13,7 @@ from pydantic import BaseModel
 
 from app_review_insights.config import Settings
 from app_review_insights.factory import _build_model_provider
-from app_review_insights.llm.cache import CachingProvider, ResponseCache, cache_key
+from app_review_insights.llm.cache import CachingProvider, ResponseCache, cache_key, schema_digest
 from app_review_insights.storage import RunRepository
 
 
@@ -126,6 +126,7 @@ def test_corrupt_entry_is_refetched_instead_of_returned(cache):
         schema_name="_Payload",
         system="system",
         user="user",
+        schema_digest=schema_digest(_Payload),
     )
     cache.put(key, schema_name="_Payload", model="deepseek-chat", response={"unexpected": 1})
 
@@ -134,6 +135,37 @@ def test_corrupt_entry_is_refetched_instead_of_returned(cache):
 
     assert inner.calls == 1, "坏条目必须触发重新调用"
     assert result.value == "模型答案"
+
+
+def test_same_schema_name_with_different_fields_does_not_hit_the_cache(cache):
+    CachingProvider(_CountingProvider(), cache).generate("system", "user", _Payload)
+
+    class _Alt(BaseModel):
+        different_field: str
+
+    _Alt.__name__ = "_Payload"
+
+    class _AltProvider(_CountingProvider):
+        def generate(self, system_prompt, user_prompt, schema):
+            self.calls += 1
+            return schema.model_validate({"different_field": "新结构"})
+
+    inner = _AltProvider()
+    result = CachingProvider(inner, cache).generate("system", "user", _Alt)
+    assert inner.calls == 1
+    assert result.different_field == "新结构"
+
+
+def test_cache_io_error_degrades_to_live_provider(cache, monkeypatch):
+    monkeypatch.setattr(
+        cache,
+        "get",
+        lambda _k: (_ for _ in ()).throw(__import__("sqlite3").OperationalError("locked")),
+    )
+    inner = _CountingProvider()
+    result = CachingProvider(inner, cache).generate("system", "user", _Payload)
+    assert result.value == "模型答案"
+    assert inner.calls == 1
 
 
 def test_factory_only_wraps_the_cache_when_enabled(tmp_path):

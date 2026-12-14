@@ -1,4 +1,5 @@
 import json
+from collections.abc import Callable
 from typing import Any
 
 from app_review_insights.llm.prompts import TEST_GENERATION_SYSTEM_PROMPT
@@ -9,6 +10,7 @@ from app_review_insights.models import Requirement, TestCase
 def generate_test_cases(
     provider: Any,
     requirements: list[Requirement],
+    on_progress: Callable[[], None] | None = None,
 ) -> list[TestCase]:
     test_cases: list[TestCase] = []
 
@@ -31,5 +33,7 @@ def generate_test_cases(
                     source_review_ids=requirement.source_review_ids,
                 )
             )
+        if on_progress is not None:
+            on_progress()
 
     return test_cases

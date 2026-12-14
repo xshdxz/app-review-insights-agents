@@ -30,6 +30,8 @@ def test_settings_can_explicitly_disable_the_model(tmp_path, monkeypatch):
 def test_load_settings_strips_notepad_bom_from_env_file(tmp_path, monkeypatch):
     from app_review_insights.config import load_settings
 
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    monkeypatch.delenv("MODEL_API_KEY", raising=False)
     env_file = tmp_path / ".env"
     env_file.write_bytes(
         b"\xef\xbb\xbfDEEPSEEK_API_KEY=sk-bom-key-1234567890\nMODEL_PROVIDER=deepseek\n"
@@ -100,7 +102,8 @@ def test_model_available_reflects_key_and_enabled_flag(monkeypatch, tmp_path):
     assert settings.model_available is False
 
 
-def test_demo_mode_defaults_to_auto(monkeypatch):
+def test_demo_mode_defaults_to_auto(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("DEMO_MODE", raising=False)
     assert load_settings().demo_mode == "auto"
 
@@ -124,3 +127,27 @@ def test_demo_replay_active_follows_mode_and_key(monkeypatch, tmp_path):
 
     monkeypatch.setenv("DEMO_MODE", "replay")
     assert load_settings().demo_replay_active is True
+
+
+def test_config_exposes_api_and_otel_settings(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ARI_API_HOST", "0.0.0.0")
+    monkeypatch.setenv("ARI_API_PORT", "9000")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4318/v1/traces")
+    settings = load_settings()
+    assert settings.ari_api_host == "0.0.0.0"
+    assert settings.ari_api_port == 9000
+    assert settings.otel_exporter_otlp_endpoint == "http://localhost:4318/v1/traces"
+
+
+def test_load_settings_tolerates_bom_when_env_replace_fails(tmp_path, monkeypatch):
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    monkeypatch.delenv("MODEL_API_KEY", raising=False)
+    env_file = tmp_path / ".env"
+    env_file.write_bytes(b"\xef\xbb\xbfDEEPSEEK_API_KEY=sk-readonly-bom-key\n")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        "app_review_insights.config.os.replace", lambda *_a: (_ for _ in ()).throw(OSError("ro"))
+    )
+    settings = load_settings()
+    assert settings.deepseek_api_key == "sk-readonly-bom-key"

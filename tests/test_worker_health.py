@@ -162,3 +162,10 @@ def test_web_process_starts_the_health_endpoint_only_once(monkeypatch):
 
     assert len(started) == 1
     assert started[0] == {"host": "127.0.0.1", "port": 0}
+
+
+def test_health_handler_configures_socket_timeout():
+    from app_review_insights.monitor.health import HealthState, build_handler
+
+    handler_cls = build_handler(HealthState())
+    assert handler_cls.timeout == 5.0

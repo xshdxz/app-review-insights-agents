@@ -58,7 +58,9 @@ def test_scheduler_loads_enabled_jobs_only(agent_repo):
     )
     scheduler.start()
     jobs = scheduler._scheduler.get_jobs()
-    assert [job.id for job in jobs] == ["job-j1"]
+    assert {job.id for job in jobs} == {"job-j1", "_ari_refresh_jobs"}
+    scheduler.refresh()
+    assert {job.id for job in scheduler._scheduler.get_jobs()} == {"job-j1", "_ari_refresh_jobs"}
     scheduler.shutdown()
 
 
@@ -155,3 +157,23 @@ def test_successful_job_does_not_log_error(agent_repo, caplog):
         scheduler._run_job("j1")
 
     assert caplog.text == ""
+
+
+def test_run_job_handles_deleted_job_and_preserves_concurrent_edits(agent_repo):
+    agent_repo.save_job(_job("j1"))
+    seen = []
+
+    def _run(goal, app_url, require_approval=False, *, review_limit=200):
+        seen.append((goal, app_url, require_approval, review_limit))
+        # 模拟运行期间界面把 cron 改掉：最终写回状态不能覆盖成旧 cron
+        current = agent_repo.get_job("j1")
+        agent_repo.save_job(current.model_copy(update={"cron": "30 10 * * *"}))
+
+    scheduler = MonitorScheduler(agent_repository=agent_repo, run_job_fn=_run, timezone="UTC")
+    scheduler._run_job("missing-job")  # 不存在时不抛 KeyError
+    scheduler._run_job("j1")
+
+    assert seen == [("监控订阅转化", "https://apps.apple.com/us/app/x/id1", False, 200)]
+    saved = agent_repo.get_job("j1")
+    assert saved.cron == "30 10 * * *"
+    assert saved.last_status == "completed"

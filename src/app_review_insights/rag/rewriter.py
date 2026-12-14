@@ -8,9 +8,12 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from pydantic import BaseModel, Field
+
+logger = logging.getLogger("ari-rag")
 
 _REWRITE_SYSTEM_PROMPT = (
     "你是一个检索优化助手。用户会给你一个产品评论分析的问题。\n"
@@ -62,5 +65,6 @@ class QueryRewriter:
                     seen.add(q.lower())
                     unique.append(q)
             return unique or [question]
-        except Exception:  # noqa: BLE001 - 改写失败降级为原始查询
+        except Exception as exc:  # noqa: BLE001 - 改写失败降级为原始查询
+            logger.warning("查询改写失败，已回退原始查询：%s", exc)
             return [question]

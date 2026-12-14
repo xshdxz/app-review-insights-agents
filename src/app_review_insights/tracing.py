@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any
@@ -51,7 +52,10 @@ def reset_for_tests() -> None:
 OTLP_ENDPOINT_ENV = "OTEL_EXPORTER_OTLP_ENDPOINT"
 
 
-def configure_tracing(service_name: str = "app-review-insights") -> bool:
+def configure_tracing(
+    service_name: str = "app-review-insights",
+    endpoint: str | None = None,
+) -> bool:
     """装配追踪；返回是否真的启用。
 
     启用条件：装了可选依赖 **且** 配了 `OTEL_EXPORTER_OTLP_ENDPOINT`。
@@ -63,14 +67,19 @@ def configure_tracing(service_name: str = "app-review-insights") -> bool:
         return False
     if _tracer is not None:
         return True
-    endpoint = os.environ.get(OTLP_ENDPOINT_ENV, "").strip()
-    if not endpoint:
+    raw_endpoint = (
+        endpoint
+        if isinstance(endpoint, str) and endpoint.strip()
+        else os.environ.get(OTLP_ENDPOINT_ENV, "")
+    )
+    resolved_endpoint = raw_endpoint.strip()
+    if not resolved_endpoint:
         return False
     try:
         from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
         from opentelemetry.sdk.trace.export import BatchSpanProcessor
 
-        exporter: Any = OTLPSpanExporter(endpoint=endpoint)
+        exporter: Any = OTLPSpanExporter(endpoint=resolved_endpoint)
         provider = TracerProvider(resource=Resource.create({"service.name": service_name}))
         provider.add_span_processor(BatchSpanProcessor(exporter))
         trace.set_tracer_provider(provider)
@@ -123,11 +132,27 @@ def span(name: str, **attributes: Any) -> Iterator[Any]:
     if _tracer is None:
         yield None
         return
+    cm = None
+    current = None
     try:
-        with _tracer.start_as_current_span(name) as current:
-            for key, value in attributes.items():
-                current.set_attribute(key, value)
-            yield current
+        cm = _tracer.start_as_current_span(name)
+        current = cm.__enter__()
+        for key, value in attributes.items():
+            current.set_attribute(key, value)
     except Exception:
-        logger.warning("span 执行失败（不影响主流程）name=%s", name, exc_info=True)
-        yield None
+        logger.warning("span 创建失败（不影响主流程）name=%s", name, exc_info=True)
+        if cm is not None:
+            try:
+                cm.__exit__(None, None, None)
+            except Exception:
+                logger.warning("span 清理失败（不影响主流程）name=%s", name, exc_info=True)
+        cm = None
+        current = None
+    try:
+        yield current
+    finally:
+        if cm is not None:
+            try:
+                cm.__exit__(*sys.exc_info())
+            except Exception:
+                logger.warning("span 结束失败（不影响主流程）name=%s", name, exc_info=True)

@@ -16,6 +16,7 @@ from __future__ import annotations
 import os
 import socket
 from datetime import datetime, timedelta
+from typing import Any
 from uuid import uuid4
 
 from app_review_insights.models import RunRecord, RunStatus
@@ -27,6 +28,8 @@ MUTEX_STATUSES = (RunStatus.PENDING, RunStatus.RUNNING, RunStatus.WAITING)
 EXECUTING_STATUSES = (RunStatus.PENDING, RunStatus.RUNNING)
 
 _OWNER: str | None = None
+_OWNER_PID: int | None = None
+_WIN_KERNEL32: Any = None
 
 
 def make_owner() -> str:
@@ -34,11 +37,13 @@ def make_owner() -> str:
 
     **按进程缓存**（而不是每次 new 一个编排器就换一个）：同一个进程里的两个编排器
     是同一个持有者，否则"我自己持有的运行"会被自己判成被别人持有，正常的模型失败
-    续跑会直接失效。
+    续跑会直接失效。若检测到 PID 变化（fork 后）则重新生成。
     """
-    global _OWNER
-    if _OWNER is None:
-        _OWNER = f"{socket.gethostname()}:{os.getpid()}:{uuid4().hex[:8]}"
+    global _OWNER, _OWNER_PID
+    pid = os.getpid()
+    if _OWNER is None or _OWNER_PID != pid:
+        _OWNER_PID = pid
+        _OWNER = f"{socket.gethostname()}:{pid}:{uuid4().hex[:8]}"
     return _OWNER
 
 
@@ -62,19 +67,20 @@ def owner_is_alive(owner: str | None) -> bool | None:
 
 
 def _win_kernel32():
-    """配置好参数类型的 kernel32。
+    """配置好参数类型的 kernel32（独立实例 + use_last_error=True，避免被 CPython 覆盖错误码）。"""
+    global _WIN_KERNEL32
+    if _WIN_KERNEL32 is not None:
+        return _WIN_KERNEL32
 
-    ctypes 默认把返回值当 32 位 int，句柄在 64 位进程上会被截断——句柄要传给
-    WaitForSingleObject 和 CloseHandle，必须声明成指针宽度。
-    """
     import ctypes
 
-    kernel32 = ctypes.windll.kernel32
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel32.OpenProcess.restype = ctypes.c_void_p
     kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
     kernel32.WaitForSingleObject.restype = ctypes.c_uint32
     kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
     kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    _WIN_KERNEL32 = kernel32
     return kernel32
 
 
@@ -90,7 +96,11 @@ def _pid_exists(pid: int) -> bool | None:
        足以让"崩溃后立刻续跑"被误判成"还有人在持有"而拒绝接管。所以这里用
        WaitForSingleObject 判它是否已经进入终止态。
     """
+    if pid <= 0:
+        return None
     if os.name == "nt":
+        import ctypes
+
         SYNCHRONIZE = 0x00100000
         WAIT_TIMEOUT = 0x102
         ERROR_INVALID_PARAMETER = 87
@@ -99,7 +109,7 @@ def _pid_exists(pid: int) -> bool | None:
         handle = kernel32.OpenProcess(SYNCHRONIZE, False, pid)
         if not handle:
             # 87 = 没有这个 PID（已彻底回收）；其它错误码多半是权限不足，判不出来
-            return False if kernel32.GetLastError() == ERROR_INVALID_PARAMETER else None
+            return False if ctypes.get_last_error() == ERROR_INVALID_PARAMETER else None
         try:
             # 已终止的进程立刻变成有信号态；还在跑的会超时
             return kernel32.WaitForSingleObject(handle, 0) == WAIT_TIMEOUT

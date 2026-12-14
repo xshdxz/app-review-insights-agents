@@ -125,7 +125,7 @@ def _render_comparison(results: list[dict]) -> None:
         summary = r.get("summary", {})
         rows.append(
             {
-                "来源": r.get("_source_path", "?").split("/")[-1],
+                "来源": Path(r.get("_source_path", "?")).name,
                 "模型": r.get("model", "?"),
                 "主题词面一致": f"{summary.get('topic_recall', 0):.1%}",
                 "主题命中（按证据）": f"{summary.get('topic_found_by_evidence', 0):.1%}",

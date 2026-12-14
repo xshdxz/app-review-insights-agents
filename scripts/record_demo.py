@@ -19,7 +19,7 @@ from app_review_insights.errors import InputDataError
 from app_review_insights.factory import build_pipeline_services
 from app_review_insights.input_parsing import import_reviews
 from app_review_insights.llm.recording import input_fingerprint
-from app_review_insights.models import AnalysisRequest, RunRecord, SourceType
+from app_review_insights.models import AnalysisRequest, RunRecord, RunStatus, SourceType
 from app_review_insights.pipeline.orchestrator import AnalysisOrchestrator, PipelineServices
 from app_review_insights.storage.cache import DEMO_ANALYSIS_GOAL, SAMPLE_PATH
 
@@ -70,6 +70,13 @@ def main(argv: list[str] | None = None) -> int:
         print("未配置可用的模型密钥，无法录制。请先在 .env 设置 DEEPSEEK_API_KEY。")
         return 1
     run = record_demo()
+    if run.status != RunStatus.COMPLETED:
+        print(
+            f"录制未完成，run_id={run.run_id}，status={run.status.value}，"
+            f"last_error={run.last_error or '未知'}",
+            file=sys.stderr,
+        )
+        return 1
     print(f"录制完成，run_id={run.run_id}，输出 {DEFAULT_DESTINATION}")
     return 0
 

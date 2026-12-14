@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel
@@ -9,7 +11,32 @@ from pydantic import BaseModel
 if TYPE_CHECKING:
     from app_review_insights.storage.agent_repository import AgentRepository
 
+logger = logging.getLogger("ari-rag")
 _REVIEW_PLATFORMS = {"app-store", "google-play"}
+
+
+def round_robin_merge(
+    buckets: Sequence[Sequence[RetrievedChunk]],
+    top_k: int,
+) -> list[RetrievedChunk]:
+    """按名次轮转合并多路/多 App 检索结果并按 review_id 去重。"""
+    if not buckets or top_k <= 0:
+        return []
+    merged: list[RetrievedChunk] = []
+    seen: set[str] = set()
+    max_len = max((len(bucket) for bucket in buckets), default=0)
+    for rank in range(max_len):
+        for bucket in buckets:
+            if rank >= len(bucket):
+                continue
+            chunk = bucket[rank]
+            if chunk.review_id in seen:
+                continue
+            seen.add(chunk.review_id)
+            merged.append(chunk)
+            if len(merged) >= top_k:
+                return merged
+    return merged
 
 
 class RetrievedChunk(BaseModel):
@@ -35,6 +62,9 @@ class CorpusRetriever:
         self.embedding_store = embedding_store
         self.include_social = include_social
 
+    def _platforms(self) -> set[str] | None:
+        return None if self.include_social else _REVIEW_PLATFORMS
+
     def search(
         self,
         query: str,
@@ -42,7 +72,12 @@ class CorpusRetriever:
         top_k: int = 10,
     ) -> list[RetrievedChunk]:
         top_k = max(1, min(top_k, 100))
-        fts_hits = self.agent_repository.search_corpus(query, app_ids=app_ids, limit=top_k * 3)
+        fts_hits = self.agent_repository.search_corpus(
+            query,
+            app_ids=app_ids,
+            limit=top_k * 3,
+            platforms=self._platforms(),
+        )
         chunks = [
             RetrievedChunk(
                 review_id=hit["review_id"],
@@ -56,7 +91,7 @@ class CorpusRetriever:
             for hit in fts_hits
         ]
         chunks = [chunk for chunk in chunks if self._allowed_platform(chunk.platform)]
-        if not chunks:
+        if not chunks and self.embedding_store is None:
             return []
         return self._rank(query, chunks, app_ids, top_k)
 
@@ -66,15 +101,12 @@ class CorpusRetriever:
         app_ids: list[str],
         top_k: int = 10,
     ) -> list[RetrievedChunk]:
-        """跨 App：每个 App 独立取 top，再按分数合并去重（保证每个 App 都有代表）。"""
+        """跨 App：每个 App 独立取 top，再按名次轮转合并去重（避免单 App 归一化分挤占代表性）。"""
         top_k = max(1, min(top_k, 100))
-        per_app: dict[str, RetrievedChunk] = {}
-        for app_id in app_ids:
-            for chunk in self.search(query, app_ids=[app_id], top_k=top_k):
-                if chunk.review_id not in per_app:
-                    per_app[chunk.review_id] = chunk
-        merged = sorted(per_app.values(), key=lambda chunk: chunk.score, reverse=True)
-        return merged[:top_k]
+        if not app_ids:
+            return []
+        buckets = [self.search(query, app_ids=[app_id], top_k=top_k) for app_id in app_ids]
+        return round_robin_merge(buckets, top_k)
 
     def _allowed_platform(self, platform: str) -> bool:
         if self.include_social:
@@ -95,9 +127,13 @@ class CorpusRetriever:
         try:
             query_vector = self.embedding_store.embed_texts([query])[0]
             hits = self.agent_repository.search_embeddings(
-                query_vector, app_ids=app_ids, limit=top_k * 3
+                query_vector,
+                app_ids=app_ids,
+                limit=top_k * 3,
+                platforms=self._platforms(),
             )
-        except Exception:  # noqa: BLE001 - embedding 故障降级为纯 FTS
+        except Exception as exc:  # noqa: BLE001 - embedding 故障降级为纯 FTS
+            logger.warning("向量检索失败，已降级为纯 FTS5 排序：%s", exc)
             return sorted(chunks, key=lambda chunk: chunk.score, reverse=True)[:top_k]
         by_id = {hit["review_id"]: float(hit["score"]) for hit in hits}
         # **两路召回**：只有向量那一路找到的评论也要进来（FTS 分为 0，靠向量分竞争）。

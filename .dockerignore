@@ -9,4 +9,6 @@ data/agent
 data/uploads
 output
 tmp
+.coverage
+.superpowers
 .env

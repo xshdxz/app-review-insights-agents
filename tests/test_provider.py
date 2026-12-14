@@ -233,3 +233,47 @@ def test_provider_raises_recoverable_error_after_bounded_retries():
         provider.generate("system", "user", BatchAnalysisResult)
 
     assert len(completions.calls) == 2
+
+
+def test_provider_fails_fast_on_4xx_and_redacts_secrets(monkeypatch):
+    import httpx
+    from openai import AuthenticationError
+
+    slept = []
+    monkeypatch.setattr("app_review_insights.llm.provider.time.sleep", slept.append)
+
+    def raise_auth(**_kwargs):
+        request = httpx.Request("POST", "https://api.example/v1/chat/completions")
+        response = httpx.Response(401, request=request)
+        raise AuthenticationError(
+            "Invalid Bearer custom-secret-token and sk-abcdef123456 at https://u:p@api.example",
+            response=response,
+            body=None,
+        )
+
+    client = type(
+        "Client",
+        (),
+        {
+            "chat": type(
+                "Chat", (), {"completions": type("C", (), {"create": staticmethod(raise_auth)})()}
+            )()
+        },
+    )()
+    provider = DeepSeekProvider(
+        client=client,
+        model="deepseek-chat",
+        max_retries=2,
+        retry_delays=(1, 2),
+        api_key="custom-secret-token",
+    )
+
+    with pytest.raises(RecoverableModelError) as exc_info:
+        provider.generate("system", "user", BatchAnalysisResult)
+
+    msg = str(exc_info.value)
+    assert slept == []
+    assert "custom-secret-token" not in msg
+    assert "sk-abcdef123456" not in msg
+    assert "https://u:p@" not in msg
+    assert "[REDACTED]" in msg

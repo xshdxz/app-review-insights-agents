@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 from uuid import uuid4
 
 import streamlit as st
+from apscheduler.triggers.cron import CronTrigger
 
 from app_review_insights.agent.human_in_loop import approve_run, reject_run
 from app_review_insights.agent.schemas import AgentEvent
@@ -28,24 +29,35 @@ def _render_job_form(stack, settings) -> None:
         review_limit = st.slider("评论数量", 100, 1000, 200, key="job-limit")
         require_approval = st.checkbox("推送前需人工审批", key="job-approval")
         if st.button("创建任务", type="primary", key="job-create"):
-            if not name or not app_url or not goal:
+            clean_name = name.strip()
+            clean_url = app_url.strip()
+            clean_goal = goal.strip()
+            clean_cron = cron.strip()
+            if not clean_name or not clean_url or not clean_goal:
                 st.error("任务名称、App 链接、分析目标必填")
+            elif not clean_url.startswith(("http://", "https://")):
+                st.error("App 链接必须以 http:// 或 https:// 开头")
             else:
-                now = datetime.now(UTC)
-                stack.agent_repository.save_job(
-                    MonitorJob(
-                        job_id=str(uuid4()),
-                        name=name.strip(),
-                        app_url=app_url.strip(),
-                        goal=goal.strip(),
-                        cron=cron.strip(),
-                        review_limit=review_limit,
-                        require_approval=require_approval,
-                        created_at=now,
-                        updated_at=now,
+                try:
+                    CronTrigger.from_crontab(clean_cron)
+                except ValueError as exc:
+                    st.error(f"cron 表达式无效（需 5 段标准写法，如 0 9 * * *）：{exc}")
+                else:
+                    now = datetime.now(UTC)
+                    stack.agent_repository.save_job(
+                        MonitorJob(
+                            job_id=str(uuid4()),
+                            name=clean_name,
+                            app_url=clean_url,
+                            goal=clean_goal,
+                            cron=clean_cron,
+                            review_limit=review_limit,
+                            require_approval=require_approval,
+                            created_at=now,
+                            updated_at=now,
+                        )
                     )
-                )
-                st.success(f"任务「{name}」已创建")
+                    st.success(f"任务「{clean_name}」已创建")
 
 
 def _render_event(status_ctx, event: AgentEvent) -> None:
@@ -107,15 +119,21 @@ def _render_job_list(stack) -> None:
                 label = f"任务「{job.name}」→ {agent_run.status.value}"
                 state = "complete" if agent_run.status == AgentRunStatus.COMPLETED else "error"
                 status.update(label=label, state=state)
-                # 刷新任务状态
-                refreshed = job.model_copy(
-                    update={
-                        "last_run_at": datetime.now(UTC),
-                        "last_status": agent_run.status.value,
-                        "updated_at": datetime.now(UTC),
-                    }
-                )
-                stack.agent_repository.save_job(refreshed)
+                # 刷新任务状态（重读最新记录，避免并发编辑被旧快照覆盖）
+                try:
+                    latest = stack.agent_repository.get_job(job.job_id)
+                except KeyError:
+                    latest = None
+                if latest is not None:
+                    now = datetime.now(UTC)
+                    refreshed = latest.model_copy(
+                        update={
+                            "last_run_at": now,
+                            "last_status": agent_run.status.value,
+                            "updated_at": now,
+                        }
+                    )
+                    stack.agent_repository.save_job(refreshed)
                 st.rerun()
             if cols[4].button("删除", key=f"del-{job.job_id}"):
                 stack.agent_repository.delete_job(job.job_id)
@@ -134,12 +152,20 @@ def _render_approvals(stack) -> None:
             st.caption(run.plan_summary or "")
             left, right = st.columns(2)
             if left.button("批准并推送", key=f"ok-{run.run_id}"):
-                approve_run(stack.agent_repository, run.run_id)
-                st.rerun()
+                try:
+                    approve_run(stack.agent_repository, run.run_id)
+                except (KeyError, ValueError) as exc:
+                    st.error(str(exc))
+                else:
+                    st.rerun()
             reason = right.text_input("驳回原因", key=f"reason-{run.run_id}")
             if right.button("驳回", key=f"no-{run.run_id}"):
-                reject_run(stack.agent_repository, run.run_id, reason or "未填写原因")
-                st.rerun()
+                try:
+                    reject_run(stack.agent_repository, run.run_id, reason or "未填写原因")
+                except (KeyError, ValueError) as exc:
+                    st.error(str(exc))
+                else:
+                    st.rerun()
 
 
 def _render_reports(stack, settings) -> None:
@@ -163,9 +189,10 @@ def _render_reports(stack, settings) -> None:
             if st.button("立即推送", key=f"push-{report.report_id}"):
                 from app_review_insights.monitor.webhook import WebhookSender
 
-                delivered = WebhookSender().send_report_by_id(
-                    report.report_id, settings, stack.agent_repository
-                )
+                with WebhookSender() as sender:
+                    delivered = sender.send_report_by_id(
+                        report.report_id, settings, stack.agent_repository
+                    )
                 if delivered:
                     st.success(f"已推送到 {len(delivered)} 个地址")
                 else:

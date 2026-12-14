@@ -216,3 +216,35 @@ def test_vector_only_candidates_still_respect_platform_isolation(repo):
     hits = retriever.search("订阅", app_ids=["app-a"], top_k=5)
 
     assert {hit.review_id for hit in hits} == {"review"}
+
+
+def test_hybrid_returns_vector_candidates_even_when_fts_returns_empty(repo):
+    indexer = CorpusIndexer(repo)
+    indexer.index_reviews(
+        [
+            _review("semantic", "app-a", "价格藏得太深，找不到续费入口"),
+            _review("social-vec", "app-a", "价格藏得太深", platform="social"),
+        ]
+    )
+    repo.upsert_embedding("semantic", [1.0, 0.0])
+    repo.upsert_embedding("social-vec", [1.0, 0.0])
+    retriever = CorpusRetriever(repo, embedding_store=_FakeEmbeddingStore([1.0, 0.0]))
+
+    hits = retriever.search("不存在的字面词", app_ids=["app-a"], top_k=5)
+
+    assert [hit.review_id for hit in hits] == ["semantic"]
+    assert hits[0].score == pytest.approx(0.4)
+
+
+def test_search_many_round_robin_balances_apps(repo):
+    indexer = CorpusIndexer(repo)
+    indexer.index_reviews(
+        [
+            _review("a1", "app-a", "订阅收费提示不清晰"),
+            _review("a2", "app-a", "订阅续费步骤太多"),
+            _review("b1", "app-b", "订阅折扣"),
+        ]
+    )
+    retriever = CorpusRetriever(repo)
+    hits = retriever.search_many("订阅", ["app-a", "app-b"], top_k=2)
+    assert {hit.app_id for hit in hits} == {"app-a", "app-b"}

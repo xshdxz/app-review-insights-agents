@@ -174,6 +174,7 @@ def build_handler(state: HealthState) -> type[BaseHTTPRequestHandler]:
 
     class _Handler(BaseHTTPRequestHandler):
         server_version = "ari-worker-health"
+        timeout = 5.0
 
         def _respond(self, code: int, body: str, content_type: str) -> None:
             payload = body.encode("utf-8")

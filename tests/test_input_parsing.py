@@ -107,3 +107,25 @@ def test_import_rejects_fractional_rating_instead_of_truncating_it():
 
     with pytest.raises(InputDataError, match="rating"):
         import_reviews(payload, "reviews.json", app_id="imported-app")
+
+
+def test_import_csv_handles_numeric_versions_blank_ids_and_na_literals():
+    payload = (
+        b"review_id,content,rating,published_at,app_version,author\n"
+        b"1,None,2,2026-08-01T10:00:00Z,2.1,123\n"
+        b",N/A works ok,4,2026-08-01T10:00:00Z,1.0,user2\n"
+    )
+
+    reviews = import_reviews(payload, "reviews.csv", app_id="appx")
+
+    assert reviews[0].review_id == "1"
+    assert reviews[0].content_original == "None"
+    assert reviews[0].app_version == "2.1"
+    assert reviews[0].author == "123"
+    assert reviews[1].review_id == "import-appx-2"
+    assert reviews[1].content_original == "N/A works ok"
+
+
+def test_import_csv_rejects_empty_file():
+    with pytest.raises(InputDataError, match="CSV"):
+        import_reviews(b"", "empty.csv", app_id="appx")

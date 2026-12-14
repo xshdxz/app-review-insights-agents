@@ -21,6 +21,9 @@ def cosine_similarity(a: list[float], b: list[float]) -> float:
     return dot / (norm_a * norm_b)
 
 
+_EMBEDDING_BATCH_SIZE = 64
+
+
 class EmbeddingStore:
     """调用 OpenAI 兼容 /embeddings 端点并为语料生成向量。"""
 
@@ -42,9 +45,15 @@ class EmbeddingStore:
             self.client = client
 
     def embed_texts(self, texts: list[str]) -> list[list[float]]:
-        response = self.client.embeddings.create(model=self.model, input=texts)
-        ordered = sorted(response.data, key=lambda item: item.index)
-        return [item.embedding for item in ordered]
+        if not texts:
+            return []
+        vectors: list[list[float]] = []
+        for start in range(0, len(texts), _EMBEDDING_BATCH_SIZE):
+            batch = texts[start : start + _EMBEDDING_BATCH_SIZE]
+            response = self.client.embeddings.create(model=self.model, input=batch)
+            ordered = sorted(response.data, key=lambda item: item.index)
+            vectors.extend(item.embedding for item in ordered)
+        return vectors
 
 
 class LocalEmbeddingStore:
@@ -56,5 +65,7 @@ class LocalEmbeddingStore:
         self.model = SentenceTransformer(model_path)
 
     def embed_texts(self, texts: list[str]) -> list[list[float]]:
+        if not texts:
+            return []
         vectors = self.model.encode(texts)
         return [vec.tolist() for vec in vectors]

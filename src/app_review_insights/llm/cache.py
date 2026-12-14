@@ -51,6 +51,12 @@ CREATE TABLE IF NOT EXISTS llm_cache_stats (
 """
 
 
+def schema_digest(schema: type[BaseModel]) -> str:
+    """生成 Pydantic Schema 结构的稳定摘要，防止同类名 Schema 修改字段后误命中旧缓存。"""
+    raw = json.dumps(schema.model_json_schema(), sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
 def cache_key(
     *,
     model: str,
@@ -59,6 +65,7 @@ def cache_key(
     schema_name: str,
     system: str,
     user: str,
+    schema_digest: str = "",
 ) -> str:
     """按请求的全部决定因素推导缓存键。
 
@@ -72,6 +79,7 @@ def cache_key(
             schema_name,
             system,
             user,
+            schema_digest,
         )
     )
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
@@ -258,8 +266,13 @@ class CachingProvider:
             schema_name=schema.__name__,
             system=system_prompt,
             user=user_prompt,
+            schema_digest=schema_digest(schema),
         )
-        cached = self.cache.get(key)
+        try:
+            cached = self.cache.get(key)
+        except (sqlite3.Error, json.JSONDecodeError, OSError) as exc:
+            logger.warning("读取响应缓存失败，回退实时调用：%s", exc)
+            cached = None
         if cached is not None:
             try:
                 return schema.model_validate(cached)
@@ -267,12 +280,18 @@ class CachingProvider:
                 # 缓存条目与本 Schema 对不上（Schema 改过而键没变就会这样）。
                 # 按未命中处理并重新调用——绝不能把坏数据交给调用方。
                 logger.warning("缓存条目与 %s 不匹配，按未命中处理", schema.__name__)
-        self.cache.note_miss()
+        try:
+            self.cache.note_miss()
+        except (sqlite3.Error, OSError) as exc:
+            logger.warning("记录缓存未命中计数失败：%s", exc)
         result = self.inner.generate(system_prompt, user_prompt, schema)
-        self.cache.put(
-            key,
-            schema_name=schema.__name__,
-            model=self.model,
-            response=result.model_dump(mode="json"),
-        )
+        try:
+            self.cache.put(
+                key,
+                schema_name=schema.__name__,
+                model=self.model,
+                response=result.model_dump(mode="json"),
+            )
+        except (sqlite3.Error, OSError) as exc:
+            logger.warning("写入响应缓存失败（不影响返回结果）：%s", exc)
         return result

@@ -12,7 +12,9 @@ from types import SimpleNamespace
 import pytest
 from pydantic import BaseModel
 
+from app_review_insights.config import Settings
 from app_review_insights.errors import ModelBudgetExceeded, RecoverableModelError
+from app_review_insights.factory import build_budget_guard
 from app_review_insights.llm.budget import make_budget_guard, start_of_today_utc
 from app_review_insights.llm.provider import DeepSeekProvider
 from app_review_insights.llm.usage import build_usage, current_run_id
@@ -173,3 +175,29 @@ def test_summary_supports_since_window(tmp_path):
     assert all_time["calls"] == 2
     assert today["calls"] == 1
     assert today["total_tokens"] == 10
+
+
+def test_build_budget_guard_skips_historical_total_when_run_id_unset(tmp_path):
+    repository = RunRepository(tmp_path / "runs.sqlite3")
+    repository.record_model_usage(
+        build_usage(
+            model="deepseek-chat",
+            prompt_tokens=1_000_000,
+            completion_tokens=0,
+            latency_ms=1.0,
+            run_id="past-expensive-run",
+        )
+    )
+    guard = build_budget_guard(
+        Settings(MODEL_BUDGET_USD_PER_RUN=0.01, DATABASE_PATH=str(tmp_path / "runs.sqlite3")),
+        repository,
+    )
+    assert guard is not None
+    guard()  # Agent/RAG 调用未设置 current_run_id，不得误把历史总花费算进单次预算
+
+    token = current_run_id.set("past-expensive-run")
+    try:
+        with pytest.raises(ModelBudgetExceeded):
+            guard()
+    finally:
+        current_run_id.reset(token)

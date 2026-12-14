@@ -72,3 +72,20 @@ def test_send_report_by_id(tmp_path):
     sender = WebhookSender(client=client)
     delivered = sender.send_report_by_id("rep1", _Settings(), agent_repo)
     assert delivered == ["https://hooks.example.com/slack"]
+
+
+def test_webhook_sender_lifecycle_and_missing_report(tmp_path):
+    from app_review_insights.storage.agent_repository import AgentRepository
+
+    repo = AgentRepository(tmp_path / "agent.sqlite3")
+
+    class _Settings:
+        webhook_type = "slack"
+        webhook_urls = ["https://hooks.example.com/slack"]
+
+    with WebhookSender() as sender:
+        assert sender._client is None
+        assert sender.send_report_by_id("missing-report", _Settings(), repo) == []
+        _ = sender.client
+        assert sender._client is not None
+    assert sender._client is None

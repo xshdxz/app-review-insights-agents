@@ -50,3 +50,28 @@ def test_embedding_upsert_and_query(repo):
     hits = repo.search_embeddings([1.0, 0.0, 0.0], app_ids=None, limit=2)
     assert hits[0]["review_id"] == "v1"
     assert hits[0]["score"] == pytest.approx(1.0)
+
+
+def test_embedding_store_handles_empty_input_and_chunks_64():
+    from app_review_insights.rag.embeddings import EmbeddingStore
+
+    calls = []
+
+    def _create(model, input):
+        calls.append(len(input))
+        data = [
+            type("Item", (), {"index": i, "embedding": [float(i)]})() for i in range(len(input))
+        ]
+        return type("Response", (), {"data": data})()
+
+    client = type(
+        "Client", (), {"embeddings": type("E", (), {"create": staticmethod(_create)})()}
+    )()
+    store = EmbeddingStore(api_key="k", model="m", client=client)
+
+    assert store.embed_texts([]) == []
+    assert calls == []
+
+    vectors = store.embed_texts([f"t-{i}" for i in range(65)])
+    assert len(vectors) == 65
+    assert calls == [64, 1]

@@ -84,14 +84,14 @@ groups:
       #
       # **uptime 门槛不是装饰**：从未跑过任务的进程该指标初值为 0（HealthState 里
       # `_last_job_at or 0`），`time() - 0` 是极大值，所以刚启动、还没走到第一个任务窗口的
-      # worker 会命中后半段条件。要求存活满 30 分钟，就把"刚起来还没到点"排除在外。
+      # worker 会命中后半段条件。默认 cron 是每天 1 次（0 9 * * *），故门槛设为 25 小时（90000s）。
       - alert: AriSchedulerSilent
-        expr: time() - ari_worker_last_job_timestamp_seconds > 1800 and ari_worker_uptime_seconds > 1800
+        expr: time() - ari_worker_last_job_timestamp_seconds > 90000 and ari_worker_uptime_seconds > 90000
         for: 10m
         labels:
           severity: warning
         annotations:
-          summary: "worker 已存活超过 30 分钟，但 30 分钟内没有任何任务跑完"
+          summary: "worker 已存活超过 25 小时，但期间没有任何任务跑完"
           description: "进程活着、ready 也是 1，因此这不是崩溃——是调度器线程没在推进（或 job 全部静默未触发）。查看启动日志里的调度失败 traceback，以及 /metrics 的 ari_worker_jobs_total 是否停止增长。"
 
       - alert: AriJobFailures

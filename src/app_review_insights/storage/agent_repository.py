@@ -1,6 +1,7 @@
 import json
 import re
 import sqlite3
+from collections.abc import Collection
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -20,9 +21,17 @@ _CORPUS_FTS_QUERY = (
     "SELECT c.review_id, c.app_id, c.content, c.platform, c.source, c.region AS storefront, "
     "       -bm25(corpus_fts) AS score "
     "FROM corpus_fts JOIN corpus c ON c.review_id = corpus_fts.review_id "
-    "WHERE corpus_fts MATCH ? {app_filter} "
+    "WHERE corpus_fts MATCH ? {app_filter} {platform_filter} "
     "ORDER BY score DESC LIMIT ?"
 )
+
+
+def _in_filter(column: str, values: Collection[str] | None) -> tuple[str, list[str]]:
+    if not values:
+        return "", []
+    ordered = sorted(set(values))
+    placeholders = ",".join("?" for _ in ordered)
+    return f"{column} IN ({placeholders})", ordered
 
 
 def fts5_available(path: Path | None = None) -> bool:
@@ -300,16 +309,24 @@ class AgentRepository:
         query: str,
         app_ids: list[str] | None = None,
         limit: int = 20,
+        *,
+        platforms: Collection[str] | None = None,
     ) -> list[dict[str, Any]]:
         """FTS5 检索：先严格 AND；无结果时回退宽松 OR，保证真实问句有召回。
 
         返回的 score 已 min-max 归一化到 [0,1]（越大越相关），供调用方直接使用。
         """
-        strict = self._run_fts_query(query, app_ids=app_ids, limit=limit, match_mode="and")
+        if platforms is not None and not platforms:
+            return []
+        strict = self._run_fts_query(
+            query, app_ids=app_ids, limit=limit, match_mode="and", platforms=platforms
+        )
         if strict:
             return self._normalize_scores(strict)
         return self._normalize_scores(
-            self._run_fts_query(query, app_ids=app_ids, limit=limit, match_mode="or")
+            self._run_fts_query(
+                query, app_ids=app_ids, limit=limit, match_mode="or", platforms=platforms
+            )
         )
 
     @staticmethod
@@ -330,18 +347,20 @@ class AgentRepository:
         app_ids: list[str] | None,
         limit: int,
         match_mode: str,
+        *,
+        platforms: Collection[str] | None = None,
     ) -> list[dict[str, Any]]:
+        if (app_ids is not None and not app_ids) or (platforms is not None and not platforms):
+            return []
         fts_query = build_fts_query(query, match_mode=match_mode)
-        app_filter = ""
-        params: list[Any] = [fts_query]
-        if app_ids:
-            placeholders = ",".join("?" for _ in app_ids)
-            app_filter = f"AND c.app_id IN ({placeholders})"
-            params.extend(app_ids)
-        params.append(limit)
+        app_clause, app_params = _in_filter("c.app_id", app_ids)
+        platform_clause, platform_params = _in_filter("c.platform", platforms)
+        app_filter = f"AND {app_clause}" if app_clause else ""
+        platform_filter = f"AND {platform_clause}" if platform_clause else ""
+        params: list[Any] = [fts_query, *app_params, *platform_params, limit]
         with self._session() as connection:
             rows = connection.execute(
-                _CORPUS_FTS_QUERY.format(app_filter=app_filter),
+                _CORPUS_FTS_QUERY.format(app_filter=app_filter, platform_filter=platform_filter),
                 params,
             ).fetchall()
         return [dict(row) for row in rows]
@@ -380,29 +399,30 @@ class AgentRepository:
         query_vector: list[float],
         app_ids: list[str] | None = None,
         limit: int = 20,
+        *,
+        platforms: Collection[str] | None = None,
     ) -> list[dict[str, Any]]:
+        if (app_ids is not None and not app_ids) or (platforms is not None and not platforms):
+            return []
+        clauses: list[str] = []
+        params: list[Any] = []
+        for column, values in (("c.app_id", app_ids), ("c.platform", platforms)):
+            clause, extra = _in_filter(column, values)
+            if clause:
+                clauses.append(clause)
+                params.extend(extra)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         with self._session() as connection:
-            if app_ids:
-                placeholders = ",".join("?" for _ in app_ids)
-                rows = connection.execute(
-                    f"""
-                    SELECT e.review_id, e.vector_json, c.app_id, c.content,
-                           c.platform, c.source, c.region AS storefront
-                    FROM embeddings e
-                    JOIN corpus c ON c.review_id = e.review_id
-                    WHERE c.app_id IN ({placeholders})
-                    """,
-                    app_ids,
-                ).fetchall()
-            else:
-                rows = connection.execute(
-                    """
-                    SELECT e.review_id, e.vector_json, c.app_id, c.content,
-                           c.platform, c.source, c.region AS storefront
-                    FROM embeddings e
-                    JOIN corpus c ON c.review_id = e.review_id
-                    """
-                ).fetchall()
+            rows = connection.execute(
+                f"""
+                SELECT e.review_id, e.vector_json, c.app_id, c.content,
+                       c.platform, c.source, c.region AS storefront
+                FROM embeddings e
+                JOIN corpus c ON c.review_id = e.review_id
+                {where_sql}
+                """,
+                params,
+            ).fetchall()
         scored = []
         for row in rows:
             vector = json.loads(row["vector_json"])

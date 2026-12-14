@@ -130,7 +130,7 @@ def test_prune_runs_keeps_recent_runs(repo):
 
 @pytest.mark.parametrize(
     "status",
-    [RunStatus.PENDING, RunStatus.RUNNING, RunStatus.WAITING],
+    [RunStatus.PENDING, RunStatus.RUNNING, RunStatus.WAITING, RunStatus.TIMED_OUT],
 )
 def test_prune_runs_never_deletes_resumable_runs(repo, status):
     """未终结的运行还能续跑，无论多老都不能删。"""
@@ -185,6 +185,7 @@ def _settings(tmp_path, **overrides):
     settings = MagicMock()
     settings.database_path = tmp_path / "runs.sqlite3"
     settings.agent_db_path = tmp_path / "agent.sqlite3"
+    settings.model_cache_path = tmp_path / "llm-cache.sqlite3"
     settings.retention_days = 90
     settings.events_keep_per_run = 5
     settings.reports_keep_per_app = 2
@@ -272,3 +273,18 @@ def test_vacuum_reclaims_space_without_corrupting(repo):
 
     repo.save_run(_run("after"))
     assert repo.get_run("after").run_id == "after"
+
+
+def test_prune_runs_removes_old_orphan_model_usage(repo):
+    orphan = build_usage(
+        model="deepseek-chat",
+        prompt_tokens=10,
+        completion_tokens=5,
+        latency_ms=1.0,
+        run_id=None,
+    ).model_copy(update={"created_at": datetime.now(UTC) - timedelta(days=200)})
+    repo.record_model_usage(orphan)
+
+    repo.prune_runs(older_than_days=90)
+
+    assert repo.model_usage_summary()["calls"] == 0

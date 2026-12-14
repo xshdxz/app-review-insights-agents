@@ -63,7 +63,9 @@ def validate_traceability(
             for finding_id in requirement.finding_ids
             if finding_id in finding_index
         ]
-        if len(linked_findings) != len(set(requirement.finding_ids)):
+        if len(requirement.finding_ids) != len(set(requirement.finding_ids)) or len(
+            linked_findings
+        ) != len(requirement.finding_ids):
             issues.append(
                 ValidationIssue(
                     entity_type="requirement",

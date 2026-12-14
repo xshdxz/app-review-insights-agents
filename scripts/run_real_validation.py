@@ -126,8 +126,16 @@ def _run_checks(payload: dict) -> list[dict]:
             )
     check(
         "test_case_count_2_to_4_per_requirement",
-        all(2 <= len(cases) <= 4 for cases in cases_by_requirement.values()),
-        {key: len(value) for key, value in cases_by_requirement.items()},
+        all(
+            2 <= len(cases_by_requirement.get(req["requirement_id"], [])) <= 4
+            for req in requirements
+        ),
+        str(
+            {
+                req["requirement_id"]: len(cases_by_requirement.get(req["requirement_id"], []))
+                for req in requirements
+            }
+        ),
     )
 
     check("traceability_valid", trace["valid"] is True, f"{len(trace.get('issues', []))} issues")

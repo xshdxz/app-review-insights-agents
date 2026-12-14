@@ -16,7 +16,7 @@ from app_review_insights.factory import build_agent_stack, build_pipeline_servic
 from app_review_insights.llm.recording import input_fingerprint
 from app_review_insights.logging_setup import configure_logging
 from app_review_insights.maintenance import start_maintenance_loop
-from app_review_insights.models import Review, RunRecord
+from app_review_insights.models import AgentRunStatus, Review, RunRecord
 from app_review_insights.monitor.alerts import make_status_alerter
 from app_review_insights.monitor.health import HealthState, start_health_server
 from app_review_insights.monitor.queue_executor import (
@@ -36,9 +36,24 @@ logger = logging.getLogger("agent-worker")
 def make_run_job_fn(stack, settings):
     webhook = WebhookSender()
 
-    def run_job(goal: str, app_url: str, require_approval: bool) -> None:
-        agent_run = stack.orchestrator.run(goal, app_url, require_approval=require_approval)
-        if agent_run.status.value in ("completed", "waiting_approval"):
+    def run_job(
+        goal: str,
+        app_url: str,
+        require_approval: bool,
+        review_limit: int | None = None,
+    ) -> None:
+        if review_limit is not None:
+            agent_run = stack.orchestrator.run(
+                goal,
+                app_url,
+                require_approval=require_approval,
+                review_limit=review_limit,
+            )
+        else:
+            agent_run = stack.orchestrator.run(goal, app_url, require_approval=require_approval)
+        if agent_run.status is AgentRunStatus.FAILED:
+            raise RuntimeError(agent_run.error or "监控 Agent 运行失败")
+        if agent_run.status in (AgentRunStatus.COMPLETED, AgentRunStatus.WAITING_APPROVAL):
             report = build_report(
                 agent_run,
                 RunRepository(settings.database_path),
@@ -46,7 +61,7 @@ def make_run_job_fn(stack, settings):
             )
             agent_run = agent_run.model_copy(update={"report_id": report.report_id})
             stack.agent_repository.save_agent_run(agent_run)
-            if agent_run.status.value == "completed":
+            if agent_run.status is AgentRunStatus.COMPLETED:
                 delivered = webhook.send_report_by_id(
                     report.report_id, settings, stack.agent_repository
                 )
@@ -64,9 +79,14 @@ def track_job_outcome(run_job: Callable[..., Any], state: HealthState) -> Callab
     异常继续向上抛，由 `MonitorScheduler` 带 traceback 记录——这里只负责计数。
     """
 
-    def _wrapper(goal: str, app_url: str, require_approval: bool = False) -> None:
+    def _wrapper(
+        goal: str,
+        app_url: str,
+        require_approval: bool = False,
+        **kwargs: Any,
+    ) -> None:
         try:
-            run_job(goal, app_url, require_approval)
+            run_job(goal, app_url, require_approval, **kwargs)
         except Exception:
             state.record_job(success=False)
             raise
@@ -144,7 +164,7 @@ def main() -> None:
     settings = load_settings()
     configure_logging(level=settings.log_level, fmt=settings.log_format)
     logger.info("worker 启动 log_format=%s", settings.log_format)
-    if configure_tracing():
+    if configure_tracing(endpoint=settings.otel_exporter_otlp_endpoint):
         logger.info("三层追踪已启用（OTel）")
     if not settings.scheduler_enabled and not settings.run_queue_enabled:
         logger.warning(
@@ -183,36 +203,36 @@ def main() -> None:
         server.server_address[1],
     )
 
-    executor = None
-    if settings.run_queue_enabled:
-        executor = start_queue_executor(
-            run_repository,
-            make_queue_services_factory(settings),
-            state,
-            stop_event,
-            poll_seconds=settings.run_queue_poll_seconds,
-            lease_timeout_seconds=settings.lease_timeout_seconds,
-            max_duration_seconds=settings.run_max_duration_seconds or None,
-        )
-        logger.info("运行队列执行者已启用（每 %s 秒轮询一次）", settings.run_queue_poll_seconds)
-
-    scheduler = None
-    if settings.scheduler_enabled:
-        stack = build_agent_stack(settings)
-        webhook = WebhookSender()
-        scheduler = MonitorScheduler(
-            agent_repository=stack.agent_repository,
-            run_job_fn=track_job_outcome(make_run_job_fn(stack, settings), state),
-            on_job_result=make_status_alerter(webhook, settings),
-        )
-        scheduler.start()
-        logger.info("scheduler started with %s jobs", len(scheduler._scheduler.get_jobs()))
-    else:
-        # 只消费队列的 worker 不必装配 agent 栈——那是调度器才需要的东西
-        logger.info("SCHEDULER_ENABLED=false：本进程只执行队列中的运行")
-
-    state.set_ready(True)
     try:
+        executor = None
+        if settings.run_queue_enabled:
+            executor = start_queue_executor(
+                run_repository,
+                make_queue_services_factory(settings),
+                state,
+                stop_event,
+                poll_seconds=settings.run_queue_poll_seconds,
+                lease_timeout_seconds=settings.lease_timeout_seconds,
+                max_duration_seconds=settings.run_max_duration_seconds or None,
+            )
+            logger.info("运行队列执行者已启用（每 %s 秒轮询一次）", settings.run_queue_poll_seconds)
+
+        scheduler = None
+        if settings.scheduler_enabled:
+            stack = build_agent_stack(settings)
+            webhook = WebhookSender()
+            scheduler = MonitorScheduler(
+                agent_repository=stack.agent_repository,
+                run_job_fn=track_job_outcome(make_run_job_fn(stack, settings), state),
+                on_job_result=make_status_alerter(webhook, settings),
+            )
+            scheduler.start()
+            logger.info("scheduler started with %s jobs", len(scheduler._scheduler.get_jobs()))
+        else:
+            # 只消费队列的 worker 不必装配 agent 栈——那是调度器才需要的东西
+            logger.info("SCHEDULER_ENABLED=false：本进程只执行队列中的运行")
+
+        state.set_ready(True)
         serve(scheduler, stop_event, executor)
     finally:
         state.set_ready(False)

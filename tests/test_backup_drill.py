@@ -112,3 +112,35 @@ def test_drill_backs_up_and_restores_through_the_backup_file(tmp_path):
     restored_path = workdir / "restored" / "runs.sqlite3"
     assert backup_path.exists() and restored_path.exists()
     assert list_tables(sqlite3.connect(restored_path)) == list_tables(sqlite3.connect(source))
+
+
+def test_drill_handles_agent_repository_fts5_shadow_tables_and_search(tmp_path):
+    """AgentRepository 含 WITHOUT ROWID FTS5 影子表：恢复后必须摘要一致且全文检索可用。"""
+    from app_review_insights.models import Review
+    from app_review_insights.storage.agent_repository import AgentRepository
+
+    source = tmp_path / "agent.sqlite3"
+    repo = AgentRepository(source)
+    repo.upsert_corpus(
+        Review(
+            review_id="r-fts",
+            app_id="app-1",
+            content_original="订阅扣费不透明",
+            rating=1,
+            published_at=datetime(2026, 1, 1, tzinfo=UTC),
+            source="fixture",
+        )
+    )
+    repo.upsert_embedding("r-fts", [1.0, 0.0])
+
+    workdir = tmp_path / "drill-agent"
+    # 预先制造残留 WAL/SHM，确认 restore 会清理干净
+    (workdir / "restored").mkdir(parents=True, exist_ok=True)
+    (workdir / "restored" / "agent.sqlite3-wal").write_bytes(b"stale-wal")
+    result = drill(source, workdir)
+
+    assert result["problems"] == []
+    assert not (workdir / "restored" / "agent.sqlite3-wal").exists()
+    restored_repo = AgentRepository(workdir / "restored" / "agent.sqlite3")
+    hits = restored_repo.search_corpus("订阅")
+    assert [hit["review_id"] for hit in hits] == ["r-fts"]

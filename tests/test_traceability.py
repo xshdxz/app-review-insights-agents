@@ -204,3 +204,18 @@ def test_traceability_rejects_test_case_linked_to_missing_requirement():
 
     assert report.valid is False
     assert any(issue.rule == "requirement_to_test_case" for issue in report.issues)
+
+
+def test_traceability_rejects_duplicate_valid_plus_missing_finding_id():
+    dup_and_missing = requirement()
+    dup_and_missing.finding_ids = ["F-001", "F-001", "F-GHOST"]
+
+    report = validate_traceability(
+        {"r-1"},
+        [finding()],
+        [dup_and_missing],
+        [case("TC-001"), case("TC-002")],
+    )
+
+    assert report.valid is False
+    assert any(issue.rule == "finding_to_requirement" for issue in report.issues)

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -45,28 +46,56 @@ def prune_model_cache(settings: Settings) -> int:
     return removed
 
 
+def prune_uploads(settings: Settings, *, now: float | None = None) -> int:
+    """清理过期的会话上传缓存文件（data/uploads/），避免磁盘无限增长。"""
+    uploads_dir = Path(settings.database_path).resolve().parents[1] / "uploads"
+    if not uploads_dir.is_dir():
+        return 0
+    current = time.time() if now is None else now
+    cutoff = current - max(0, int(settings.retention_days)) * 86400
+    removed = 0
+    for entry in uploads_dir.iterdir():
+        if not entry.is_file():
+            continue
+        try:
+            if entry.stat().st_mtime < cutoff:
+                entry.unlink()
+                removed += 1
+        except OSError:
+            logger.warning("清理上传文件失败：%s", entry, exc_info=True)
+    return removed
+
+
 def run_maintenance(settings: Settings | None = None) -> dict[str, int]:
     """执行一轮清理与空间回收，返回各项删除计数。"""
     settings = settings or load_settings()
     run_repository = RunRepository(settings.database_path)
     agent_repository = AgentRepository(settings.agent_db_path)
 
+    events_removed = run_repository.prune_events(keep_per_run=settings.events_keep_per_run)
+    runs_removed = run_repository.prune_runs(older_than_days=settings.retention_days)
+    reports_removed = agent_repository.prune_reports(keep_per_app=settings.reports_keep_per_app)
+    cache_entries_removed = prune_model_cache(settings)
+    uploads_removed = prune_uploads(settings)
+
     result: dict[str, Any] = {
-        "events_removed": run_repository.prune_events(keep_per_run=settings.events_keep_per_run),
-        "runs_removed": run_repository.prune_runs(older_than_days=settings.retention_days),
-        "reports_removed": agent_repository.prune_reports(
-            keep_per_app=settings.reports_keep_per_app
-        ),
-        "cache_entries_removed": prune_model_cache(settings),
+        "events_removed": events_removed,
+        "runs_removed": runs_removed,
+        "reports_removed": reports_removed,
+        "cache_entries_removed": cache_entries_removed,
+        "uploads_removed": uploads_removed,
     }
 
-    if any(result.values()):
-        # 只有真的删过东西才值得付出 VACUUM 的代价（它会重写整个库文件）
+    vacuumed = 0
+    if events_removed or runs_removed:
         run_repository.vacuum()
+        vacuumed = 1
+    if reports_removed:
         agent_repository.vacuum()
-        result["vacuumed"] = 1
-    else:
-        result["vacuumed"] = 0
+        vacuumed = 1
+    if cache_entries_removed:
+        vacuumed = 1
+    result["vacuumed"] = vacuumed
 
     logger.info("数据维护完成：%s", result)
     return result

@@ -59,6 +59,7 @@ class GooglePlayCollector:
         parsed = self.parse_url(app_url)
         bounded = max(1, min(limit, _MAX_REVIEWS))
         reviews: list[Review] = []
+        seen_ids: set[str] = set()
         page = 0
         while len(reviews) < bounded and page < 10:
             payload = {
@@ -81,14 +82,21 @@ class GooglePlayCollector:
                 ) from exc
             if not rows:
                 break
+            new_in_page = 0
             for row in rows:
                 try:
                     review = self._map(row, parsed.package, parsed.lang)
                 except Exception:
                     continue
+                if review.review_id in seen_ids:
+                    continue
+                seen_ids.add(review.review_id)
                 reviews.append(review)
+                new_in_page += 1
                 if len(reviews) >= bounded:
                     return reviews
+            if new_in_page == 0:
+                break
             page += 1
         if not reviews:
             raise CollectionError("Google Play 评论源返回 0 条数据，请改用 JSON/CSV 导入")
@@ -104,11 +112,15 @@ class GooglePlayCollector:
         if not isinstance(envelope, list) or len(envelope) < 2:
             return []
         rows = envelope[1]
+        if not isinstance(rows, list):
+            return []
         return [row for row in rows if isinstance(row, list)]
 
     @staticmethod
     def _map(row: list[Any], package: str, lang: str) -> Review:
         # 行结构：[id, [作者, 头像, "", 日期], 评分, null, [标题, [正文], null, [版本], null], null]
+        if not row:
+            raise ValueError("empty row")
         author_block = row[1] if len(row) > 1 else None
         author = author_block[0] if isinstance(author_block, list) and author_block else None
         date_value = (
@@ -118,19 +130,26 @@ class GooglePlayCollector:
         content_block = row[4] if len(row) > 4 else None
         title = ""
         body = ""
-        if isinstance(content_block, list):
+        if isinstance(content_block, list) and content_block:
             title = content_block[0] or ""
-            if len(content_block) > 1 and isinstance(content_block[1], list):
+            if len(content_block) > 1 and isinstance(content_block[1], list) and content_block[1]:
                 body = content_block[1][0] or ""
         review_id = row[0] if row[0] else f"gp-{package}-{author}-{date_value}"
         published = _parse_play_date(date_value)
+        valid_rating = (
+            rating_value
+            if isinstance(rating_value, int)
+            and not isinstance(rating_value, bool)
+            and 1 <= rating_value <= 5
+            else 3
+        )
         return Review(
             review_id=str(review_id),
             app_id=package,
             storefront=lang,
             title=str(title),
             content_original=f"{title}\n{body}".strip() or "（无正文）",
-            rating=int(rating_value) if isinstance(rating_value, int) else 3,
+            rating=valid_rating,
             published_at=published,
             source="google-play:web",
             platform="google-play",

@@ -54,3 +54,26 @@ def test_collect_empty_is_error():
     collector = GooglePlayCollector(client=client)
     with pytest.raises(CollectionError):
         collector.collect("https://play.google.com/store/apps/details?id=com.example.app", 10)
+
+
+def test_collect_deduplicates_repeating_page_and_sanitizes_bool_rating():
+    payload = FIXTURE.read_bytes()
+    calls = {"count": 0}
+
+    def handler(_request):
+        calls["count"] += 1
+        return httpx.Response(200, content=payload)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    reviews = GooglePlayCollector(client=client).collect(
+        "https://play.google.com/store/apps/details?id=com.example.app", 10
+    )
+    assert len(reviews) == 2
+    assert calls["count"] == 2  # 第二页 0 条新 ID 即终止翻页
+
+    mapped = GooglePlayCollector._map(
+        ["gp-bool", ["u", "", "", "2026-01-01"], True, None, None], "p", "en"
+    )
+    assert mapped.rating == 3
+    with pytest.raises(ValueError):
+        GooglePlayCollector._map([], "p", "en")
