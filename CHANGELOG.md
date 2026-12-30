@@ -6,6 +6,8 @@
 
 ### 新增
 
+- **公开在线演示入口**：Streamlit Community Cloud 示例实例已设为公开（`https://xsh-review-insights.streamlit.app/`），
+  README 首屏恢复公开体验链接与徽章，并将项目定位表述对齐为“高可靠产品评论分析与情报 Agent 系统”
 - **告警/看板的反向核对**（`tests/test_ops_assets.py`）：原有核对是单向的（只验"引用的指标存在"），
   结构上抓不到"暴露了却没人消费"。新增孤儿检查 + 一条豁免清单（每项须写明理由），
   以及"时间戳类规则必须带 uptime 门槛"的不变式

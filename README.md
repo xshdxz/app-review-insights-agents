@@ -1,14 +1,11 @@
-# App Review Insights · 多 Agent 产品情报系统
+# App Review Insights · 高可靠产品评论分析与情报 Agent 系统
 
 [![CI](https://github.com/xshdxz/app-review-insights-agents/actions/workflows/ci.yml/badge.svg)](https://github.com/xshdxz/app-review-insights-agents/actions/workflows/ci.yml)
+[![Live Demo](https://img.shields.io/badge/Live%20Demo-Streamlit%20Cloud-FF4B4B?logo=streamlit&logoColor=white)](https://xsh-review-insights.streamlit.app/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](pyproject.toml)
 
-**免密钥演示：** 不配置任何密钥启动即进入**演示模式**——在自带样例上回放一次真实运行的模型输出，
-「开始分析」可点、跑完整条流水线，全程不调用外部 API（两条命令见下面的「快速开始」）。
-
-> 曾托管在 Streamlit Community Cloud；该实例目前设为**私有**（仅所有者可见），因此这里不提供公开链接。
-> 需要自己部署一份可公开访问的 demo，步骤见 `docs/deploy-streamlit-cloud.md`。
+**在线免密钥演示：** <https://xsh-review-insights.streamlit.app/>（公开实例，零外部 API 调用，在自带样例上回放一次真实运行的模型输出，「开始分析」可直接点击跑完整条流水线；免费层休眠唤醒约需 30 秒。本地无密钥启动同样进入演示模式，命令见下方「30 秒跑起来」）。
 
 **把 App Store / Google Play / 社交评论，变成有证据支撑的产品发现、分版本 PRD 需求与可追溯测试用例。**
 

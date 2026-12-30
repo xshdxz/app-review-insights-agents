@@ -11,7 +11,7 @@ Streamlit Cloud 按固定优先级查找依赖文件：`uv.lock → Pipfile → 
 1. 登录 <https://share.streamlit.io> → **Create app**。
 2. 填写仓库配置：Repository=`xshdxz/app-review-insights-agents`、Branch=`main`、Main file path=`app.py`。
 3. 在 **Advanced settings** 将 **Python version** 选为 **3.11**（与 CI 覆盖矩阵对齐）；**Secrets** 公开演示可留空。
-4. 点击 **Deploy**；若希望外部访客打开（否则默认跳登录），需在 **Settings → Sharing** 改为 Public（当前示例实例保持私有，故根 README 未挂公开外链）。
+4. 点击 **Deploy**；若希望外部访客打开（否则默认跳登录），需在 **Settings → Sharing** 改为 Public（公开示例实例：<https://xsh-review-insights.streamlit.app/>）。
 
 ## 两种运行模式
 
